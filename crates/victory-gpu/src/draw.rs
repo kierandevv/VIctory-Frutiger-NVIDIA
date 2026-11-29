@@ -1651,8 +1651,9 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
-        // All of every group, unless the dispatch says otherwise.
-        if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
+        // All of every group, unless the dispatch says otherwise. (A split
+        // mesh program's mark says nothing to it: `dispatch_mesh`.)
+        if kind == victory_shader::emit::USER_DISPATCH_THREADS_X || kind == victory_shader::emit::USER_MESH_SPLIT {
             return 0;
         }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
@@ -3802,20 +3803,24 @@ impl State {
                 .unwrap_or(u32::MAX),
             _ => 0,
         };
-        // The alpha layer only with VICTORY_AMBIENT_SPECULAR_ALPHA=1: its pixels
-        // are of transparent surfaces (glass, foam, wakes on water) and the
-        // depth read is the opaque one behind them; outdoors on water that is
-        // the bottom, the reflected direction is wrong and the estimate dark
-        // (play session 2026-11-27: dark patches on the water around a boat).
-        // On again by default (2026-11-27): those dark patches were water tiles the tile
-        // list had dropped (`VICTORY_LOOPS_WAVE`), not this; without it glass in a dark room
-        // mirrors the bright sky (run fix2, spectacles 75 s into the opening). `=0`: off.
-        let alpha_too = !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
-        if role == Role::Miss
-            && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
-        {
-            crate::ambient::note_miss(MissNote::Water);
-            return false;
+        // The alpha layer takes the estimate only with
+        // VICTORY_AMBIENT_SPECULAR_ALPHA=1: its pixels are of transparent
+        // surfaces (glass, foam, wakes on water) and the depth read is the
+        // opaque one behind them; outdoors on water that is the bottom, the
+        // reflected direction is wrong and the estimate dark (play session
+        // 2026-11-27: dark patches on the water around a boat). Otherwise its
+        // sky light is kept and bounded by the light around
+        // (`crate::ambient::alpha`), which needs neither depth nor normal.
+        let mut bound = None;
+        if role == Role::Miss && layer != crate::ambient::MISS_OPAQUE {
+            match crate::ambient::alpha() {
+                crate::ambient::Alpha::Estimate if layer == crate::ambient::MISS_ALPHA => {}
+                crate::ambient::Alpha::Bound(multiple) if layer == crate::ambient::MISS_ALPHA => bound = Some(multiple),
+                _ => {
+                    crate::ambient::note_miss(MissNote::Water);
+                    return false;
+                }
+            }
         }
         let Some(heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()
         else {
@@ -3844,7 +3849,7 @@ impl State {
             let host = crate::resource::host_resource(resource as This)?;
             // SAFETY: a live resource.
             let desc = unsafe { host.GetDesc() };
-            Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+            Some((desc, heap.gpu_handle_raw((start + offset * 4) / 32)))
         };
         let at = match role {
             Role::Resolve => LIGHT,
@@ -4010,16 +4015,52 @@ impl State {
             }),
             Role::Radiance | Role::Air => image,
         };
+        // A miss program with its rays' image but no depth of the picture
+        // in its tables (RTX 5080, Series S and X, 2026-11-27: variant
+        // 06bb6e728c7c99bf has a 1x1 texture at the depth's place and
+        // only textures of the rays' own size beside it, in every frame of
+        // the world; the estimate never ran and glossy surfaces indoors
+        // mirrored the sky). The opaque layer's sky light is bounded there
+        // as the alpha layer's is, which reads no depth.
+        if role == Role::Miss && image.is_some() && depth.is_none() && bound.is_none() {
+            bound = crate::ambient::opaque_bound();
+        }
+        let depth = if bound.is_some() { depth.or(image) } else { depth };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
             if role == Role::Miss {
                 crate::ambient::note_miss(MissNote::NotReady);
                 // Once per program: what its tables hold, so one run names
                 // the place of the rays' image and of the depth.
-                static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                // Again at its 1024th and 8192nd such dispatch: the first is
+                // often before the world, with other textures in the tables
+                // than a frame of the world has (RTX 5080, 2026-11-27: the
+                // one listing of a run named a 1x1 texture at the depth's
+                // place, and the stand-in never ran afterwards).
+                static SEEN: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
                 let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                if seen.len() < 16 && !seen.contains(&p.name) {
-                    seen.push(p.name.clone());
+                let nth = match seen.iter().position(|(name, _)| *name == p.name) {
+                    Some(at) => {
+                        seen[at].1 = seen[at].1.saturating_add(1);
+                        seen[at].1
+                    }
+                    None if seen.len() < 16 => {
+                        seen.push((p.name.clone(), 1));
+                        1
+                    }
+                    None => 0,
+                };
+                if matches!(nth, 1 | 1024 | 8192) {
+                    tracing::info!(
+                        program = %p.name,
+                        nth,
+                        layer,
+                        image = ?image.as_ref().map(|(d, _)| (d.Width, d.Height, d.Format.0)),
+                        depth = ?depth.as_ref().map(|(d, _)| (d.Width, d.Height, d.Format.0)),
+                        usual_depth = ?entry(ResourceType::Srv, MISS_DEPTH).map(|(d, _)| (d.Width, d.Height, d.Format.0)),
+                        usual_depth_stencil = stencil_at(MISS_DEPTH),
+                        "reflections stand-in: what was found of the miss program's rays' image and depth"
+                    );
                     let held: Vec<String> = t
                         .used
                         .iter()
@@ -4052,6 +4093,8 @@ impl State {
         // The miss program's image is of half the picture's size, its depth
         // (32-bit) of the whole.
         let sizes = match role {
+            // The bound reads the rays' image alone.
+            Role::Miss if bound.is_some() => true,
             Role::Miss => {
                 use windows::Win32::Graphics::Dxgi::Common::{
                     DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_FLOAT,
@@ -4083,9 +4126,42 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
-        });
+        }, bound);
+        // The resolve's second image of light, where it is another texture
+        // of the same kind and size as the first.
+        if ran && role == Role::Resolve
+            && let Some(multiple) = crate::ambient::second()
+        {
+            let host_at = |(slot, offset): (u8, u32)| {
+                let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                    return None;
+                };
+                let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+                let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+                match view {
+                    View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
+                    _ => None,
+                }
+            };
+            let (first, other) = (host_at(LIGHT), host_at(crate::ambient::SECOND_LIGHT));
+            if let (Some(first), Some(other), Some((d, second))) =
+                (first, other, entry(ResourceType::Uav, crate::ambient::SECOND_LIGHT))
+                && first != other
+                && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && d.Format.0 == 42
+                && (d.Width, d.Height) == (of.Width, of.Height)
+            {
+                crate::ambient::cap_second(list, &Views {
+                    image: second,
+                    depth,
+                    size: [of.Width as u32, of.Height],
+                    slices: 1,
+                    depth_size: [seen.Width as u32, seen.Height],
+                }, multiple);
+            }
+        }
         if ran && role == Role::Miss {
-            crate::ambient::note_miss(MissNote::Ran(layer));
+            crate::ambient::note_miss(if bound.is_some() { MissNote::Bounded } else { MissNote::Ran(layer) });
         }
         ran
     }
@@ -4345,6 +4421,9 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
+        // A program that runs each console group as several host groups
+        // (`victory_shader::emit::USER_MESH_SPLIT`).
+        let x = x.saturating_mul(crate::pipeline::host_pipeline(self.pipeline as This).map_or(1, mesh_split));
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = mesh_test() != 1
@@ -4503,7 +4582,7 @@ impl State {
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
+                            .is_some_and(|host| group.needs_snapshot(heap, host.in_place(), table))
                     }),
                     _ => false,
                 };
@@ -4584,7 +4663,7 @@ impl State {
                     if *depth {
                         TESTED_DEPTH.set((reader.3, true));
                     }
-                    made.push((slot, first * 32));
+                    made.push((slot, host.shader_slot(first) * 32));
                     continue;
                 }
                 let depth_before = TESTED_DEPTH.get();
@@ -4620,7 +4699,7 @@ impl State {
                         known.ready.push((reader, depth));
                     }
                 }
-                made.push((slot, first * 32));
+                made.push((slot, host.shader_slot(first) * 32));
                 continue;
             }
             let Some(first) = host.dynamic(n).or_else(|| {
@@ -4687,7 +4766,10 @@ impl State {
                     // (Told once per record and recording; with
                     // `VICTORY_TABLED_REREAD=1` also of a slot the queue
                     // holds again since: written after its first read.)
+                    // (Not for a pool slot: a table's record past the host's
+                    // own slots gets none, the draw reads its dynamic copy.)
                     if let Some(title) = title_first
+                        && title + k < host.in_place()
                         && listed.texture
                         && (listed.tabled != Some((title + k, kind.is_some()))
                             || (crate::descriptor::host::tabled_reread()
@@ -4730,6 +4812,7 @@ impl State {
                         // place as the texture pass would have made it,
                         // for a shader that picks it by index all the same.
                         if let Some(title) = title_first
+                            && title + k < host.in_place()
                             && crate::descriptor::host::is_texture_view(&view)
                         {
                             host.texture_slot_tabled(title + k, kind.is_some());
@@ -4746,7 +4829,7 @@ impl State {
                     }
                 }
             }
-            made.push((slot, first * 32));
+            made.push((slot, host.shader_slot(first) * 32));
         }
         made
     }
@@ -5082,6 +5165,16 @@ impl State {
         }
     }
 
+    /// The title waits for earlier work without holding the prefetch parser
+    /// (`crate::list::syncs::batch_pfp`): what was written since the batch's
+    /// clamp pass is not the title's to read as arguments yet, so the batch
+    /// stays open (counted when it would have ended).
+    pub(crate) fn waited_without_parser(&mut self) {
+        if self.batch.as_ref().is_some_and(|b| b.wrote) {
+            crate::list::syncs::kept_open();
+        }
+    }
+
     /// Where the clamped record of `kind` at `arguments` of the copy `args`
     /// is, from the open batch or a new one ([`batches`]): the scratch
     /// buffer, the offset, the step between records there (a slot), and
@@ -5213,8 +5306,23 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        // A mesh program that runs each console group as several host
+        // groups: its records' counts are multiplied in the clamp
+        // (`crate::indirect::bound_split`), which the batches and windows do
+        // not do, so it is clamped alone. (Before, such a program run
+        // indirectly drew the first quarter of its console groups alone.)
+        let split = if kind == MESH { mesh_split(p) } else { 1 };
+        if split > 1 {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    split,
+                    "an indirect mesh execution of a program split over host groups: its group counts multiplied (VICTORY_MESH_SPLIT)"
+                );
+            });
+        }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        let batch = if split == 1 && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -5230,6 +5338,7 @@ impl State {
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
         let windowed = windows()
+            && split == 1
             && kind != DISPATCH
             && max == 1
             && count.is_none()
@@ -5286,7 +5395,7 @@ impl State {
                 let bounded = if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
                 } else {
-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                    crate::indirect::bound_split(list, (&args.buffer, offset), count_arg, (kind, step, records), split)
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;
@@ -5468,6 +5577,16 @@ fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
 
 /// Where a compute pipeline's user data has a word the host computes: the
 /// root parameter and the dword in it.
+/// Host groups per title group of the mesh program of `p`: the `dword` of
+/// its `USER_MESH_SPLIT` mark, 1 without one.
+fn mesh_split(p: &HostPipeline) -> u32 {
+    p.stages
+        .iter()
+        .flat_map(|s| s.translated().host.user_data.iter())
+        .find(|u| u.root == RootType::Other(victory_shader::emit::USER_MESH_SPLIT))
+        .map_or(1, |u| u.dword.max(1))
+}
+
 fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
     let stage = p.stages.first().filter(|_| p.compute)?;
     let (param, _) = stage.user_data?;

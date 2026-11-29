@@ -99,6 +99,13 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword of a mesh program that runs
+/// each console group as several host groups (its outputs pass the host's
+/// 32 KiB at the console's 128 vertices): the host dispatches the
+/// metadata's `dword` (4) times the title's group count and sets the
+/// dword to 0. The program reads the console group as the host group's
+/// id divided by that.
+pub const USER_MESH_SPLIT: u32 = 0x107;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -163,6 +170,36 @@ pub fn set_view_heap_limit(null_slot: u32) {
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Title view slots from here on are looked up in the host's remap table
+/// ([`set_view_remap`]); below it a title slot is the host slot.
+pub const VIEW_REMAP_FROM: u32 = 1 << 19;
+/// Where the remap table lies in the [`SLOT_STRIDES`] buffer, in dwords: entry
+/// `i - VIEW_REMAP_FROM` for title slot `i`. The strides of host slots end
+/// below it (a host heap has at most 1 000 000 views where it is used).
+pub const VIEW_REMAP_AT: u32 = 1 << 20;
+/// The first title slot past the remap table; slots from here read its last
+/// entry, which the host keeps null.
+pub const VIEW_REMAP_END: u32 = VIEW_REMAP_FROM + (SLOT_STRIDES_COUNT - VIEW_REMAP_AT);
+
+/// Whether shaders look up title view slots past [`VIEW_REMAP_FROM`] in the
+/// host's remap table. On a host that caps its view heap below the title's
+/// (NVIDIA: 1 000 000 views against the title's 1 245 184), the slots past
+/// the ones mirrored one to one each get a host slot from a pool, and the
+/// table says which (`victory_gpu` `descriptor::host`). Without it they read
+/// the null slot: materials whose constant buffers the title placed there
+/// read zeros (fork issue 545: the diner phone's black screen).
+static VIEW_REMAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`VIEW_REMAP`].
+pub fn set_view_remap(on: bool) {
+    VIEW_REMAP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`VIEW_REMAP`].
+pub fn view_remap() -> bool {
+    VIEW_REMAP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).
@@ -476,6 +513,47 @@ impl Shader {
         props: (u32, u32),
     ) -> V {
         self.heap_handle_at(block, index, sampler, nonuniform, props, false)
+    }
+
+    /// The host slot of title view slot `index` ([`view_remap`]): `index` itself below
+    /// [`VIEW_REMAP_FROM`], else the host's remap table entry for it (in the
+    /// [`SLOT_STRIDES`] buffer, which every shader that picks views by index binds). Only for
+    /// indices into the title's heap, not for slots the host hands a shader itself (a draw's
+    /// table in dynamic slots, the host's memory views).
+    pub fn remap_view(&mut self, block: usize, index: V) -> V {
+        use super::bitcode::{Bin, Cast};
+        if !view_remap() || VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) == 0 || raw_views() != 0 {
+            return index;
+        }
+        let i32t = self.t.i32;
+        let from = self.m.i32(VIEW_REMAP_FROM);
+        // The entry: max(index, FROM) - FROM, kept inside the table (dx.op UMax 39, UMin 40).
+        let at_least = self.op(block, "binary.i32", Attr::ReadNone, i32t, 39, &[index, from]);
+        let off = self.m.bin(block, Bin::Sub, at_least, from);
+        let last = self.m.i32(VIEW_REMAP_END - VIEW_REMAP_FROM - 1);
+        let off = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[off, last]);
+        self.m.tag(off, super::bitcode::Tag::Clamp);
+        let base = self.m.i32(VIEW_REMAP_AT);
+        let dword = self.m.bin(block, Bin::Add, off, base);
+        let two = self.m.i32(2);
+        let byte = self.m.bin(block, Bin::Shl, dword, two);
+        let h = self.root_srv_handle(SLOT_STRIDES);
+        let iu = self.m.undef(i32t);
+        let mask = self.m.i8(1);
+        let align = self.m.i32(4);
+        let ret = self.t.res_ret;
+        let r = self.op(block, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[h, byte, iu, mask, align]);
+        let f = self.m.extract(block, r, 0);
+        let mapped = self.m.cast(block, Cast::Bitcast, f, i32t);
+        // Below FROM the index itself: high = min(index >> 19, 1), and
+        // index + high * (mapped - index), with no compare and select.
+        let shift = self.m.i32(19);
+        let top = self.m.bin(block, Bin::LShr, index, shift);
+        let one = self.m.i32(1);
+        let high = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[top, one]);
+        let diff = self.m.bin(block, Bin::Sub, mapped, index);
+        let step = self.m.bin(block, Bin::Mul, high, diff);
+        self.m.bin(block, Bin::Add, index, step)
     }
 
     /// [`Shader::heap_handle`]; `bounded`: the index is inside the host's heap already

@@ -170,8 +170,10 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         0 if desc.flags & RENDER_TARGET != 0 => Swizzle::SW_64KB_R_X,
         0 => Swizzle::SW_4KB_S,
         1 => Swizzle::LINEAR,
-        l if l & !0xff == 0x100 => Swizzle(l & 0xff),
-        _ => return None,
+        // 64 KiB undefined swizzle: a reserved (tiled) resource, whose
+        // default mode is 64 KiB display.
+        2 => Swizzle::SW_64KB_D,
+        l => Swizzle(texture::layout_mode(l)?),
     };
     texture::Texture::new(&TextureDesc {
         dimension,

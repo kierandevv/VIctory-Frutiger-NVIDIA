@@ -1101,7 +1101,8 @@ pub(crate) fn ready(
     Some(Ready {
         directory: directory.gpu(directory.span().0),
         faults: m.faults.2,
-        base,
+        // The host's own number for it: shaders index the heap with it.
+        base: heap.shader_slot(base),
     })
 }
 

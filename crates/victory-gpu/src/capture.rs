@@ -47,7 +47,26 @@ pub(crate) fn listed(n: u64) -> bool {
     });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
-    named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+    named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after)) || hotkey(n)
+}
+
+/// F11 pressed in play: the next two frames are captured (with
+/// `VICTORY_DUMP_TARGETS`, their targets too), to catch what is on screen.
+fn hotkey(n: u64) -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F11};
+    static AT: AtomicU64 = AtomicU64::new(u64::MAX);
+    static DOWN: AtomicBool = AtomicBool::new(false);
+    // SAFETY: a plain query of the key's state.
+    let down = unsafe { GetAsyncKeyState(i32::from(VK_F11)) } < 0;
+    if down && !DOWN.swap(true, Relaxed) {
+        AT.store(n + 1, Relaxed);
+        tracing::info!(frame = n + 1, "F11: the next two frames are captured");
+    } else if !down {
+        DOWN.store(false, Relaxed);
+    }
+    let at = AT.load(Relaxed);
+    at != u64::MAX && (n == at || n == at + 1)
 }
 
 /// With a capture folder, for the frames [`listed`]: `what` is added to
@@ -96,7 +115,26 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     let what = what();
     let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
     if file.as_ref().is_none_or(|f| f.0 != frame) {
-        let Ok(made) = std::fs::File::create(folder.join(format!("frame-{frame}-ops.txt"))) else {
+        // Appended to, not made anew: the title records two frames at once on
+        // several threads, so `frame` goes back and forth, and making the
+        // file again each time left one line of a frame of thousands. The
+        // first time a frame is met in this run, its file is emptied.
+        static BEGUN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+        let path = folder.join(format!("frame-{frame}-ops.txt"));
+        let fresh = {
+            let mut begun = BEGUN.lock().unwrap_or_else(|e| e.into_inner());
+            let fresh = !begun.contains(&frame);
+            if fresh {
+                begun.push(frame);
+            }
+            fresh
+        };
+        let opened = if fresh {
+            std::fs::File::create(&path)
+        } else {
+            std::fs::OpenOptions::new().append(true).open(&path)
+        };
+        let Ok(made) = opened else {
             return;
         };
         *file = Some((frame, 0, made));
@@ -150,8 +188,18 @@ pub(crate) fn wanted(n: u64) -> bool {
     // In the world: every 8th frame's picture, a timeline of the opening
     // cutscene (its shots do not fall on the same frame numbers from run to
     // run, so single frames cannot be compared between runs).
+    //
+    // `VICTORY_CAPTURE_WORLD_EVERY=<frames>` (8 unless set): a saved frame
+    // takes 45 to 55 ms more than the others (RTX 5080, 2560x1440,
+    // 2026-11-27: 75 to 85 ms against 30), so at every 8th the run's 95th
+    // percentile of frame times is the capture's own; at every 64th the
+    // percentile is the title's and the route can still be followed.
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_CAPTURE_WORLD_EVERY").ok().and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0).unwrap_or(8)
+    });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
-    let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
+    let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(every);
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 

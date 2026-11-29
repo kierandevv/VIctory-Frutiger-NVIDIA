@@ -492,7 +492,16 @@ fn main() -> Result<()> {
             }
             play::explain_preload();
             translate::precompile(paths, jobs)?;
-            warm::run(jobs, None, false, false, None)?;
+            // `VICTORY_PRELOAD_USED=1`: only the pipelines earlier runs drew
+            // with (`warm --used`), a few thousand in place of every one any
+            // run made: after a translator change, the pipelines of what is
+            // being played are ready in minutes, and the rest are made when
+            // first drawn.
+            let used = std::env::var_os("VICTORY_PRELOAD_USED").is_some_and(|v| v == "1");
+            if used {
+                println!("Only the pipelines earlier runs drew with (VICTORY_PRELOAD_USED=1).");
+            }
+            warm::run(jobs, None, false, used, None)?;
             warm::into_library(jobs)
         }
         #[cfg(windows)]

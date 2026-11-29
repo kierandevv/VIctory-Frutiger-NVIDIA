@@ -137,7 +137,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        // A mesh program that runs each console group as several host
+        // groups (its count in `kind`'s bits from 8 on: `bound_split`).
+        uint split = max(kind >> 8, 1u);
+        // The counts after the first mean nothing (`one_dim`).
+        bool one = ONE_DIM && g.x > 0;
+        g = uint3(min(g.x * split, 65535u), one ? 1u : min(g.y, 1u), one ? 1u : min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -302,10 +307,36 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+/// Whether an indirect mesh record is its first count alone, run as `(x, 1,
+/// 1)` whatever its other two counts hold (`VICTORY_MESH_ONE_DIM`, on; `0`:
+/// multiplied by them, each at most 1, as before).
+///
+/// The title's mesh programs are one-dimensional, and a direct dispatch of
+/// one has always run so (`crate::draw` `dispatch_mesh`). Most of its
+/// indirect records are `(n, 1, 1)`, but those its terrain tessellation
+/// counts itself (`CS_InitCounts`, `CS_CalcChunkOffsets`, then
+/// `MST_DS_TerrainTransform`) are `(n, 0, 0)`: multiplied out they drew
+/// nothing, while the depth of the same ground was there. Beaches were black
+/// for it (capture-2 of 2026-11-28: all 55 of the frame's tessellated
+/// terrain draws, none of which touched the picture). The zeros are the
+/// title's own: `CS_CalcChunkOffsets` stores the literal `(n, 0, 0, 0)`,
+/// which is the record of the console's `DISPATCH_MESH_X` (a count, two
+/// reserved words, the payload's address), though the signature is the
+/// plain mesh one. That the console reads the count alone there too is
+/// inferred from that and from the direct dispatch.
+fn one_dim() -> u32 {
+    u32::from(std::env::var("VICTORY_MESH_ONE_DIM").map_or(true, |v| v != "0"))
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define ONE_DIM {}\n{source}",
+        widest(amd(device)),
+        rest(),
+        one_dim()
+    );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -391,16 +422,35 @@ fn validate_layout(
 /// until the next clamp into it: executions read it with no barrier of
 /// their own. Replaces the list's compute root signature and pipeline
 /// (callers bind theirs after). `None` if the clamp or alignment is not
-/// available.
+/// available. (The draws call [`bound_split`]; the tests this.)
+#[cfg(test)]
 pub(crate) fn bound(
     list: &HostList,
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
-    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    bound_split(list, src, count, spec, 1)
+}
+
+/// [`bound`] of mesh records for a program that runs each console group as
+/// `split` host groups (`victory_shader::emit::USER_MESH_SPLIT`): each
+/// record's group count comes out `split` times what the title asked, as a
+/// direct dispatch's does (`crate::draw` `dispatch_mesh`). Without it such a
+/// program run indirectly drew the first quarter of its console groups
+/// alone. The count rides in `kind`'s bits from 8 on, which the clamp's
+/// tests of `kind` (draws 0 and 1, dispatches 2, mesh above) do not see.
+pub(crate) fn bound_split(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+    split: u32,
+) -> Option<ID3D12Resource> {
+    let bytes = validate_layout((kind, stride, records), src.1, count.map(|(_, off)| off))?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
+    let kind = if kind == 10 && split > 1 { kind | split.min(255) << 8 } else { kind };
+    clamp_into(list, c, &dst, budget, src, count, (kind, stride, records), false).then_some(dst)
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -461,8 +511,10 @@ fn record_clamp_as(
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
 ) -> bool {
+    // (A mesh split count in the bits from 8 on, [`bound_split`]: the
+    // layout is the plain kind's.)
     let Some(bytes) = validate_layout(
-        (kind, stride, records),
+        (kind & 0xff, stride, records),
         src_offset,
         count.map(|(_, off)| off),
     ) else {
@@ -647,11 +699,11 @@ void main() {
 }
 "#;
 
-    struct WarpHarness {
-        device: ID3D12Device,
+    pub(crate) struct WarpHarness {
+        pub(crate) device: ID3D12Device,
         queue: ID3D12CommandQueue,
         allocator: ID3D12CommandAllocator,
-        list: ID3D12GraphicsCommandList,
+        pub(crate) list: ID3D12GraphicsCommandList,
         fence: ID3D12Fence,
         submitted: u64,
         event: HANDLE,
@@ -678,7 +730,7 @@ void main() {
         }
 
         /// On the software adapter, or the first one (for measurements).
-        fn on(software: bool) -> Option<Self> {
+        pub(crate) fn on(software: bool) -> Option<Self> {
             let turn = warp_turn();
             // SAFETY: plain DXGI query and D3D12 test harness setup.
             unsafe {
@@ -771,7 +823,7 @@ void main() {
         }
 
         /// Device-local `DEFAULT`-heap UAV scratch buffer.
-        fn default_uav(&self, size: u64) -> ID3D12Resource {
+        pub(crate) fn default_uav(&self, size: u64) -> ID3D12Resource {
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 ..Default::default()
@@ -828,7 +880,7 @@ void main() {
             sig.unwrap()
         }
 
-        fn submit_and_wait(&mut self) {
+        pub(crate) fn submit_and_wait(&mut self) {
             self.submitted += 1;
             // SAFETY: closing, executing, waiting on fence, and resetting our list.
             unsafe {
@@ -2293,6 +2345,59 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         );
         // Inactive slot 3 was never copied from `src_args`.
         assert_ne!(clamped_words[21], 0xDEAD_BEEF);
+    }
+
+    /// A mesh record is its first count: `(34, 0, 0)`, as the title's terrain
+    /// tessellation leaves them, runs 34 groups, and what is empty stays so.
+    #[test]
+    fn warp_mesh_records_are_one_dimensional() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const KIND_MESH: u32 = 10;
+        const STRIDE: u32 = 32;
+        let records = [[34u32, 0, 0], [0, 0, 0], [5, 1, 1], [7, 9, 0], [0, 1, 1], [u32::MAX; 3]];
+        // (Nothing of a record over the most a dispatch runs.)
+        let want = [[34u32, 1, 1], [0, 0, 0], [5, 1, 1], [7, 1, 1], [0, 1, 1], [0, 0, 0]];
+        let total = u64::from(STRIDE) * records.len() as u64;
+        let (src, src_ptr, _) = warp.shared_buffer(total);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (back, back_ptr, _) = warp.shared_buffer(total);
+        let dst = warp.default_uav(total);
+        // SAFETY: mapped buffers of these sizes; nothing runs.
+        unsafe {
+            std::ptr::write_bytes(src_ptr, 0, total as usize);
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            for (i, record) in records.iter().enumerate() {
+                for (w, word) in record.iter().enumerate() {
+                    src_ptr.cast::<u32>().add(i * 8 + w).write_volatile(*word);
+                }
+            }
+        }
+        assert!(record_clamp_as(
+            &warp.clamp,
+            &warp.list,
+            (&dst, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            (&src, 0),
+            None,
+            (KIND_MESH, STRIDE, records.len() as u32),
+            false,
+        ));
+        // SAFETY: an open list; the records are readable as arguments.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            warp.list.CopyBufferRegion(&back, 0, &dst, 0, total);
+        }
+        warp.submit_and_wait();
+        for (i, want) in want.iter().enumerate() {
+            // SAFETY: the list has run; mapped words.
+            let got = [0, 1, 2].map(|w| unsafe { back_ptr.cast::<u32>().add(i * 8 + w).read_volatile() });
+            assert_eq!(got, *want, "record {i}: {:?}", records[i]);
+        }
+        // Charged for the groups that run: 34, 5 and 7 of them.
+        // SAFETY: as above.
+        assert_eq!(unsafe { budget_ptr.cast::<u32>().read_volatile() }, (34 + 5 + 7) * 128);
     }
 
     /// WARP D3D12 test proving `BUDGET` saturates without 32-bit unsigned

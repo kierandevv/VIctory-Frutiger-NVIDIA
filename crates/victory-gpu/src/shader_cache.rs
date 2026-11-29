@@ -71,6 +71,8 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_LOCAL",
             "VICTORY_F16_NEAREST",
             "VICTORY_FILTER_3D",
+            "VICTORY_F16_MODE",
+            "VICTORY_CS_DERIVATIVES",
             "VICTORY_HELPER_OWN",
             "VICTORY_FIRSTLANE_OWN",
             "VICTORY_FIRST_HALF",
@@ -78,9 +80,14 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_BVH_MISS",
+            "VICTORY_NAN_SCRUB",
             "VICTORY_THREAD_TICKET",
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
+            "VICTORY_WAVE_PAIRS",
+            "VICTORY_WAVE_PAIRS_FP32",
+            "VICTORY_CUBE_ARRAYS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

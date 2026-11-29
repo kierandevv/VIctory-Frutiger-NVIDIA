@@ -191,6 +191,15 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 /// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
 fn mirror(handle: u64) {
+    mirror_as(handle, false);
+}
+
+/// [`mirror`]; `copied`: the title copied the descriptor there (its draws'
+/// tables are built so), which past the host's own slots waits some frames
+/// for a draw that reads it as a table, as the records it copies as bytes do
+/// (`host::Pool`: thousands a frame, each given a pool slot and back).
+#[cfg(windows)]
+fn mirror_as(handle: u64, copied: bool) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let Some(&(_, _, at)) = heaps
         .iter()
@@ -210,6 +219,10 @@ fn mirror(handle: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
+                if copied && index >= host.in_place() && index < host.count() && host.copied_waits() {
+                    host.copied_wait(crate::frame::current(), vec![index]);
+                    return;
+                }
                 host.mirror(index, handle, false);
             }
         }
@@ -459,7 +472,7 @@ pub(crate) fn sync_heaps() {
         let of_tables = std::sync::atomic::AtomicU64::new(0);
         crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
             for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
-                if host.copied_tabled(index, frame) {
+                if host.copied_tabled(index, frame) || host.pool_tabled(index) {
                     of_tables.fetch_add(1, Relaxed);
                 } else {
                     host.mirror(index, start + u64::from(index) * step, false);
@@ -565,6 +578,14 @@ pub(crate) fn sync_heaps() {
                         // or a pass: noted some frames on, unless a
                         // draw's table turns out to hold them.
                         if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                            out.wait.push(index);
+                            continue;
+                        }
+                        // Past the host's own slots (a pool's, `host::Pool`):
+                        // the title writes its draws' tables there by the
+                        // thousand a frame; those wait too, and get a pool
+                        // slot only if no draw read them as a table.
+                        if index >= host.in_place() && host.copied_waits() {
                             out.wait.push(index);
                             continue;
                         }
@@ -904,10 +925,13 @@ impl Drop for Heap {
 }
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
-/// depth).
+/// depth, and the console's unbounded samplers, sized as samplers).
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
+    [32, 16, 128, 128, 16].get(kind as usize).copied()
 }
+
+/// The console's heap type 4: samplers without a size limit (GDK gen9).
+const UNBOUNDED_SAMPLERS: u32 = 4;
 
 /// Device method.
 pub(crate) extern "system" fn increment_size(_: This, kind: u32) -> u32 {
@@ -1902,7 +1926,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         };
         #[cfg(windows)]
         for i in 0..u64::from(count) {
-            mirror(dst + i * step);
+            mirror_as(dst + i * step, true);
         }
     }
 }
@@ -1985,9 +2009,14 @@ pub(crate) extern "system" fn create_heap(
     out: *mut This,
 ) -> HRESULT {
     // SAFETY: the title passes a description (null is tolerated).
-    let Some(&desc) = (unsafe { desc_ptr.as_ref() }) else {
+    let Some(&(mut desc)) = (unsafe { desc_ptr.as_ref() }) else {
         return E_INVALIDARG;
     };
+    if desc.kind == UNBOUNDED_SAMPLERS {
+        // Samplers whose border colours come from a short table: kept as
+        // a plain sampler heap.
+        desc.kind = SAMPLERS;
+    }
     let Some(size) = increment(desc.kind).map(|i| u64::from(i) * u64::from(desc.count.max(1)))
     else {
         return E_INVALIDARG;

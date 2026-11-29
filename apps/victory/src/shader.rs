@@ -151,7 +151,19 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                     Some(Ok(programs)) if !programs.is_empty() => {
                         t.with_native += 1;
                         let mut list = Vec::new();
-                        for n in &programs {
+                        let notes = if disasm {
+                            dxil.and_then(|p| victory_shader::program_notes(p.data).ok()).unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        for (k, n) in programs.iter().enumerate() {
+                            if let Some(note) = notes.get(k).filter(|note| note.stage == n.stage) {
+                                listing.push(format!(
+                                    "    {:?} float mode {:#x}, dx10 clamp {}, ieee {}",
+                                    note.stage, note.float_mode, note.dx10_clamp, note.ieee_mode
+                                ));
+                                listing.extend(note.descriptor_loads.iter().map(|d| format!("    {d:?}")));
+                            }
                             *t.native_stages.entry(n.stage).or_default() += 1;
                             list.push(format!("{:?} {} B", n.stage, n.code.len()));
                             if disasm {

@@ -408,7 +408,13 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Pages the title has freed while others of the section live on.
+    freed: std::sync::atomic::AtomicUsize,
 }
+
+/// Pages the title freed whose section lives on (their memory stays committed
+/// until the last page of the section goes), now and the most so far.
+static FREED_HELD: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
 
 impl Section {
     /// Where bytes of `n` pages from page `index` on can be written,
@@ -493,6 +499,10 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
+        let freed = *self.freed.get_mut();
+        if freed > 0 {
+            FREED_HELD[0].fetch_sub(freed, std::sync::atomic::Ordering::Relaxed);
+        }
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
         if let Some(&base) = self.window.get()
             && base != 0
@@ -771,6 +781,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        freed: std::sync::atomic::AtomicUsize::new(0),
     });
     let mut table = page_table_mut();
     let Some(first) = table.take(n) else {
@@ -814,6 +825,25 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut held = 0;
+        for slice in &gone {
+            // (this slice and others: views or the section's other pages)
+            if Arc::strong_count(&slice.section) > 1 {
+                slice.section.freed.fetch_add(1, Relaxed);
+                held += 1;
+            }
+        }
+        if held > 0 {
+            let now = FREED_HELD[0].fetch_add(held, Relaxed) + held;
+            let most = FREED_HELD[1].fetch_max(now, Relaxed).max(now);
+            // a line each time the most grows by another 256 MB
+            if (most * PAGE) >> 28 > ((most - held.min(most)) * PAGE) >> 28 {
+                tracing::info!(held_mb = now * PAGE >> 20, most_mb = most * PAGE >> 20, "pages the title freed that stay committed with their section");
+            }
+        }
+    }
     drop(gone);
     1
 }

@@ -42,6 +42,8 @@ const _: () = assert!(size_of::<ResourceDesc>() == 0x38);
 
 const SWIZZLED: u32 = 0x100;
 const ROW_MAJOR: u32 = 1;
+/// How a title marks a reserved (tiled) resource.
+const UNDEFINED_64KB: u32 = 2;
 const ALLOW_RENDER_TARGET: u32 = 1;
 const ALLOW_DEPTH_STENCIL: u32 = 2;
 const TEXTURE_1D: u32 = 2;
@@ -58,6 +60,9 @@ const TEXTURE_3D: u32 = 4;
 fn suggested(desc: &ResourceDesc) -> Swizzle {
     if desc.dimension == TEXTURE_1D {
         Swizzle::LINEAR
+    } else if desc.layout == UNDEFINED_64KB {
+        // A reserved (tiled) resource: 64 KiB display by default.
+        Swizzle::SW_64KB_D
     } else if desc.flags & ALLOW_DEPTH_STENCIL != 0 {
         Swizzle::SW_64KB_Z_X
     } else if desc.flags & ALLOW_RENDER_TARGET != 0 {
@@ -144,8 +149,8 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
     let swizzle = match desc.layout {
         0 => suggested(desc),
         ROW_MAJOR => Swizzle::LINEAR,
-        l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
-        _ => return None,
+        UNDEFINED_64KB => Swizzle::SW_64KB_D,
+        l => Swizzle(victory_formats::texture::layout_mode(l)?),
     };
     let texture = Texture::new(&TextureDesc {
         dimension,

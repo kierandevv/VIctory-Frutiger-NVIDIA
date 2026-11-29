@@ -20,6 +20,7 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 pub(crate) mod thin;
+pub(crate) mod syncs;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -1675,33 +1676,47 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// bottom of the pipe `(flags, control, address, size)`. The host orders
 /// nothing between dispatches by itself: what shaders wrote is waited for
 /// here as at the title's barriers (the ray-tracing structure builder has
-/// no other wait between its stages).
+/// no other wait between its stages). What each sync waits for is read from
+/// its flags ([`syncs`]): cache operations alone wait for nothing.
 /// (Arguments may be what earlier shaders wrote from here on:
 /// `State::synced`.)
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        // The shapes of the title's calls, each once.
+        static SEEN: std::sync::Mutex<Vec<(u32, u32, bool)>> = std::sync::Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let shape = (flags, control, address == 0);
+        if seen.len() < 64 && !seen.contains(&shape) {
+            seen.push(shape);
+            tracing::info!(
+                flags = format_args!("{flags:#x}"),
+                control = format_args!("{control:#x}"),
+                address = format_args!("{address:#x}"),
+                size = format_args!("{size:#x}"),
+                "a pipeline sync"
+            );
+        }
+    }
     #[cfg(windows)]
     {
-        with_state(this, |_, state| state.synced());
+        let plan = syncs::plan(flags, syncs::cache_only());
+        syncs::count(plan);
+        if plan == syncs::Plan::Nothing {
+            return;
+        }
+        if !syncs::batch_pfp() || syncs::holds_parser(flags, control) {
+            with_state(this, |_, state| state.synced());
+        } else {
+            with_state(this, |_, state| state.waited_without_parser());
+        }
+        if plan == syncs::Plan::Arguments {
+            return;
+        }
         if let Some(list) = host_list(this) {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             #[cfg(feature = "diagnostics")]
-            {
-                // The shapes of the title's calls, each once.
-                static SEEN: std::sync::Mutex<Vec<(u32, u32, bool)>> = std::sync::Mutex::new(Vec::new());
-                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                let shape = (flags, control, address == 0);
-                if seen.len() < 64 && !seen.contains(&shape) {
-                    seen.push(shape);
-                    tracing::info!(
-                        flags = format_args!("{flags:#x}"),
-                        control = format_args!("{control:#x}"),
-                        address = format_args!("{address:#x}"),
-                        size = format_args!("{size:#x}"),
-                        "a pipeline sync"
-                    );
-                }
-                crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
-            }
+            crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
@@ -1738,10 +1753,12 @@ impl Upload {
 /// owns until it is reset, which the CPU writes and the GPU reads at the
 /// same address; null on failure. The title's BVH builder puts
 /// its instance descriptions there (and wrote through our old
-/// `E_NOTIMPL` as a pointer).
-extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
-    let align = usize::try_from(alignment).unwrap_or(0).max(16);
-    let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
+/// `E_NOTIMPL` as a pointer). Both arguments are 32-bit in the gen9 header
+/// (`AllocateFromCommandAllocatorX`): the upper halves of their registers
+/// are not the caller's to set, so they are not read.
+extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    let align = (alignment as usize).max(16);
+    let Some(len) = (size as usize).checked_add(align) else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
@@ -2085,13 +2102,15 @@ pub(crate) fn take_counts() -> (u64, u64) {
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when
-/// the 32 or 64 bits at `address` compare as asked with `reference`.
+/// the 32 or 64 bits at `address` compare as asked with `reference`; a
+/// 32-bit wait compares the value's bits under `mask`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ValueWait {
     address: u64,
     comparison: u32,
     reference: u64,
     wide: bool,
+    mask: u32,
 }
 
 impl ValueWait {
@@ -2156,7 +2175,7 @@ impl ValueWait {
         let (value, reference) = if self.wide {
             (value, self.reference)
         } else {
-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
+            (value & u64::from(self.mask), self.reference & 0xFFFF_FFFF)
         };
         match self.comparison {
             1 => false,
@@ -2215,12 +2234,13 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     by
 }
 
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool, mask: u32) {
     let wait = ValueWait {
         address,
         comparison,
         reference,
         wide,
+        mask,
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
@@ -2253,11 +2273,41 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
-extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+/// `(address, comparison, reference, mask, flags)`: the 32 bits at
+/// `address`, under `mask`, against `reference` (GDK gen9 header).
+/// `VICTORY_WAIT_MASK=0` compares all 32 bits, as before. A mask of 0,
+/// which would compare nothing (and wait forever on an equal), is taken
+/// as all 32 bits too: a caller built against a layout without the mask
+/// would pass its flags (usually 0) there.
+extern "system" fn wait_value(
+    this: This,
+    address: u64,
+    comparison: u32,
+    reference: u32,
+    mask: u32,
+    _flags: u32,
+) {
+    static MASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let masked = *MASKED
+        .get_or_init(|| std::env::var("VICTORY_WAIT_MASK").map_or(true, |v| v.trim() != "0"));
+    let mask = if masked && mask != 0 { mask } else { u32::MAX };
+    if mask != u32::MAX {
+        static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            tracing::info!(
+                address = format_args!("{address:#x}"),
+                comparison,
+                reference,
+                mask = format_args!("{mask:#x}"),
+                "a list waits for a memory value under a mask (VICTORY_WAIT_MASK=0 ignores masks)"
+            );
+        }
+    }
+    wait_for(this, address, comparison, u64::from(reference), false, mask);
 }
+/// `(address, comparison, reference, flags)`: no mask on 64-bit waits.
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+    wait_for(this, address, comparison, reference, true, u32::MAX);
 }
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
@@ -2290,23 +2340,52 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
-/// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
-/// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
-extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
-    defer_write(this, address, Written::Value(u64::from(value)), 4);
-    value_written(this, address, u64::from(value));
+/// 64 bits: done when the list has run, as the GPU would. The flags are the
+/// gen9 header's bottom-of-pipe write flags (`d3d12_xs.h`,
+/// `D3D12XBOX_WRITE_VALUE_BOP_FLAGS`): 1 writes the GPU timestamp instead of
+/// the value, 2 the system timestamp, in both widths (the 32-bit form keeps
+/// the low half).
+extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, flags: u32) {
+    let what = if timestamps32() {
+        bop_written(u64::from(value), flags)
+    } else {
+        Written::Value(u64::from(value))
+    };
+    defer_write(this, address, what, 4);
+    if let Written::Value(value) = what {
+        value_written(this, address, value);
+    }
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
-    const GPU_TIMESTAMP: u32 = 1;
-    const SYSTEM_TIMESTAMP: u32 = 2;
-    let what = match flags {
-        GPU_TIMESTAMP => Written::GpuTimestamp,
-        SYSTEM_TIMESTAMP => Written::SystemTimestamp,
-        _ => Written::Value(value),
-    };
+    let what = bop_written(value, flags);
     defer_write(this, address, what, 8);
     if let Written::Value(value) = what {
         value_written(this, address, value);
+    }
+}
+
+/// What a bottom-of-pipe write with `flags` stores.
+fn bop_written(value: u64, flags: u32) -> Written {
+    const GPU_TIMESTAMP: u32 = 1;
+    const SYSTEM_TIMESTAMP: u32 = 2;
+    match flags {
+        GPU_TIMESTAMP => Written::GpuTimestamp,
+        SYSTEM_TIMESTAMP => Written::SystemTimestamp,
+        _ => Written::Value(value),
+    }
+}
+
+/// Whether 32-bit bottom-of-pipe writes honour the timestamp flags as the
+/// 64-bit ones do (`VICTORY_WRITE32_TIMESTAMPS`, on; `0`: they store the
+/// value argument, as before, whatever the flags say).
+fn timestamps32() -> bool {
+    #[cfg(windows)]
+    {
+        crate::toggled!("VICTORY_WRITE32_TIMESTAMPS")
+    }
+    #[cfg(not(windows))]
+    {
+        true
     }
 }
 
@@ -2522,6 +2601,36 @@ mod tests {
         assert_eq!(stale([2000u64].into_iter(), 1000, 100), 0);
     }
 
+    /// A 32-bit wait compares the bits under its mask; 64-bit ones have none.
+    #[test]
+    fn value_waits_compare_under_their_mask() {
+        let wait = ValueWait {
+            address: 0,
+            comparison: 3,
+            reference: 0x5,
+            wide: false,
+            mask: 0xff,
+        };
+        assert!(wait.holds_for(0xab05));
+        assert!(!wait.holds_for(0xab06));
+        let ge = ValueWait {
+            comparison: 7,
+            reference: 0x10,
+            mask: 0xffff,
+            ..wait
+        };
+        // The high half is someone else's; it does not make the value larger.
+        assert!(!ge.holds_for(0x7fff_0001));
+        assert!(ge.holds_for(0x0000_0011));
+        let wide = ValueWait {
+            wide: true,
+            mask: u32::MAX,
+            reference: 0x1_0000_0000,
+            ..ge
+        };
+        assert!(wide.holds_for(0x1_0000_0000));
+    }
+
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
         let null = std::ptr::null();
@@ -2556,12 +2665,44 @@ mod tests {
         // SAFETY: 40 bytes were handed out.
         unsafe { p.write_bytes(0xab, 40) };
         assert!(allocate_upload(list, 8, 0x30).is_null(), "not a power of two");
+        // The arguments are 32-bit: what the caller leaves in the upper
+        // halves of the registers is not read.
+        #[cfg(target_arch = "x86_64")]
+        {
+            type Wide = extern "system" fn(This, u64, u64) -> *mut u8;
+            // SAFETY: the same calling convention; on x86-64 the 32-bit
+            // arguments are the low halves of the registers passed.
+            let wide: Wide = unsafe { std::mem::transmute(allocate_upload as *const ()) };
+            let p = wide(list, 0xdead_beef_0000_0028, 0x1234_5678_0000_0100);
+            assert!(!p.is_null() && (p as usize).is_multiple_of(0x100));
+        }
         assert_eq!(reset(list, allocator, null), S_OK);
         // SAFETY: the list is ours.
         assert!(unsafe { &(*list.cast::<List>()).uploads }.lock().unwrap().is_empty());
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    /// Bottom-of-pipe writes with a timestamp flag store a timestamp in
+    /// both widths, not the value argument; without a flag, the value.
+    #[test]
+    fn bottom_of_pipe_writes_honour_the_timestamp_flags() {
+        const SENTINEL: u32 = 0x5eed_f00d;
+        let null = std::ptr::null();
+        let mut word = 0u32;
+        write32(null, (&raw mut word) as u64, SENTINEL, 0, 0);
+        assert_eq!(word, SENTINEL);
+        for flags in [1, 2] {
+            word = 0;
+            write32(null, (&raw mut word) as u64, SENTINEL, 0, flags);
+            assert_ne!(word, SENTINEL, "flags {flags}");
+        }
+        let mut wide = 0u64;
+        write64(null, (&raw mut wide) as u64, u64::from(SENTINEL), 0, 2);
+        assert_ne!(wide, u64::from(SENTINEL));
+        // Unknown flags store the value.
+        assert!(matches!(bop_written(7, 3), Written::Value(7)));
     }
 
     /// An offset near `u64::MAX` must not overflow and write outside the

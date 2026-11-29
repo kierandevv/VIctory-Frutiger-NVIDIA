@@ -133,8 +133,22 @@ pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     step: u32,
-    /// Slots mirroring the title's; view heaps have `dynamic` more.
+    /// Slots mirroring the title's; view heaps have `dynamic` more. With a
+    /// pool ([`Pool`]) this is the title's whole count, and slots from
+    /// `ident` on are the pool's: these numbers are ours, the host's places
+    /// for them come from [`HostHeap::phys`].
     count: u32,
+    /// Title slots below this have the host slot of the same number (all of
+    /// them without a pool).
+    ident: u32,
+    /// Where the dynamic slots lie in the host's heap (`count` without a
+    /// pool).
+    dyn_at: u32,
+    /// Host slots for the title's slots past `ident` (NVIDIA's capped heap;
+    /// `victory_shader::emit::view_remap`), or none.
+    pool: Option<Pool>,
+    /// The host slot kept null that shaders clamp to (0: none).
+    null: u32,
     /// Dynamic slots past `count`: [`DYNAMIC`] in view heaps, none in
     /// sampler heaps. (Upstream falls back to 2^16 on a capped host heap;
     /// ours keeps 2^18 there: 2^16 and 2^17 both ran out in this title.)
@@ -1942,6 +1956,13 @@ pub(crate) fn probe_view_limit() {
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
         victory_shader::emit::set_view_heap_limit(views - 1);
+        // A heap capped below the title's: the title's slots past those
+        // mirrored one to one get host slots from a pool, which shaders
+        // look up (`Pool`). `VICTORY_VIEW_REMAP=0`: they read the null slot,
+        // as before.
+        let remap = views == PORTABLE_VIEWS && std::env::var_os("VICTORY_VIEW_REMAP").is_none_or(|v| v != "0");
+        victory_shader::emit::set_view_remap(remap);
+        tracing::info!(remap, "title view slots past the mirrored ones are remapped by the shaders");
     });
 }
 
@@ -1958,28 +1979,254 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
-/// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
-/// (0: none): up to four times as many where the host heap has the room (a
-/// host that takes more than [`PORTABLE_VIEWS`]; `VICTORY_DYNAMIC_SLOTS`
-/// sets the most). 2^18 ran out in the title's bigger places (session
-/// play-1125-0127: 27,000 to 35,000 tables a frame, up to 3,285 of them
-/// refused, with 2,639 indirect draws and dispatches).
-fn dynamic_slots(count: u32, null: u32) -> u32 {
-    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+/// Maximum dynamic slots permitted on a host view heap capped at
+/// [`PORTABLE_VIEWS`] (`1_000_000`, e.g. NVIDIA where `null == 999_999`):
+/// `524_288`, leaving at least `475_711` title descriptor slots and ensuring
+/// `null - extra` can never underflow.
+const PORTABLE_DYNAMIC_CAP: u32 = DYNAMIC << 1;
+
+fn dynamic_slots_override() -> Option<u32> {
+    static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
         std::env::var("VICTORY_DYNAMIC_SLOTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DYNAMIC << 2)
-    });
-    if null < PORTABLE_VIEWS {
-        return DYNAMIC;
+    })
+}
+
+/// Pure dynamic-slot sizing for a heap of `count` title slots whose null
+/// sentinel is `null` (`0`: unprobed) and optional explicit
+/// `VICTORY_DYNAMIC_SLOTS` override (`requested`).
+///
+/// Returns `(extra, clamped_override)` where `clamped_override` is true if an
+/// explicit override exceeded the safe cap within [`PORTABLE_VIEWS`].
+fn dynamic_slots_for(count: u32, null: u32, requested: Option<u32>) -> (u32, bool) {
+    if null == 0 {
+        let extra = requested.map_or(DYNAMIC, |req| req.clamp(DYNAMIC, DYNAMIC << 2));
+        return (extra, false);
     }
-    null.saturating_sub(count).min(most).max(DYNAMIC)
+    if null < PORTABLE_VIEWS {
+        // On NVIDIA (`probe_view_limit` -> `PORTABLE_VIEWS = 1_000_000`),
+        // `null == PORTABLE_VIEWS - 1 == 999_999 < PORTABLE_VIEWS`. Honoring
+        // explicit `VICTORY_DYNAMIC_SLOTS` within `PORTABLE_DYNAMIC_CAP`
+        // avoids hard-capping dynamic slots at 262,144.
+        let ceiling = PORTABLE_DYNAMIC_CAP.min(null.saturating_sub(1));
+        let floor = DYNAMIC.min(ceiling);
+        return match requested {
+            Some(req) => (req.clamp(floor, ceiling), req > ceiling),
+            None => {
+                // Without an explicit override, never shrink title slots below
+                // `count`, while still granting unused headroom up to `ceiling`
+                // (even count so dynamic pairs stay aligned).
+                let spare = (null.saturating_sub(count) & !1).min(ceiling);
+                (spare.max(floor), false)
+            }
+        };
+    }
+    let most = requested.unwrap_or(DYNAMIC << 2);
+    let ceiling = null.saturating_sub(1);
+    let extra = null.saturating_sub(count).min(most).max(DYNAMIC).min(ceiling);
+    (extra, false)
+}
+
+/// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
+/// (0: none): up to four times as many on uncapped hosts, and up to
+/// [`PORTABLE_DYNAMIC_CAP`] on [`PORTABLE_VIEWS`]-capped hosts when requested
+/// via `VICTORY_DYNAMIC_SLOTS` or when `count` leaves headroom.
+fn dynamic_slots(count: u32, null: u32, requested: Option<u32>) -> u32 {
+    let (extra, clamped) = dynamic_slots_for(count, null, requested);
+    if clamped {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                requested = requested.unwrap_or(0),
+                capped = extra,
+                null,
+                "VICTORY_DYNAMIC_SLOTS capped within PORTABLE_VIEWS to preserve title descriptor slots"
+            );
+        });
+    }
+    extra
+}
+
+/// Host slots given to the title's view slots past those mirrored one to one,
+/// on a host whose view heap is smaller than the title's (NVIDIA caps it at
+/// 1,000,000 views; the title's has 1,245,184). The title has few live views
+/// out there (some 5,600 in the opening, fork issue 545), spread over its
+/// whole range: each gets one of these when the title writes it, and the
+/// shaders find it in the remap table of the strides buffer
+/// (`victory_shader::emit::VIEW_REMAP_AT`).
+/// `VICTORY_VIEW_POOL=<slots>` (131072 unless set: some 56,000 were live at
+/// once while the world loaded, a few thousand after).
+struct Pool {
+    /// The first host slot of the pool, and how many (the last kept for
+    /// writes when none is free).
+    start: u32,
+    len: u32,
+    /// Per title slot from `ident` on: its host slot + 1 (0: none).
+    map: Vec<std::sync::atomic::AtomicU32>,
+    /// Host slots given back, with the frame they were (not handed out again
+    /// for some frames: lists sent before may still read them), and how many
+    /// were never handed out yet.
+    free: Mutex<(std::collections::VecDeque<(u32, u64)>, u32)>,
+}
+
+/// Title slots that have a pool slot now (all heaps).
+pub(crate) static POOLED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static POOL_GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static POOL_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a view heap capped by the host gets a [`Pool`]: the translator
+/// looks title slots up (`view_remap`), there are no raw twins, and the
+/// identity range still reaches `VIEW_REMAP_FROM` (shaders take slots below
+/// it as they are).
+fn pooled_heap(sampler: bool, null: u32, raw: u32, extra: u32) -> bool {
+    !sampler
+        && raw == 0
+        && victory_shader::emit::view_remap()
+        && null.saturating_sub(extra) >= victory_shader::emit::VIEW_REMAP_FROM + pool_slots()
+}
+
+/// Frames a host slot given back by the pool waits before it is handed out.
+const POOL_REST: u64 = 4;
+
+fn pool_slots() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VIEW_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1 << 17)
+    })
 }
 
 impl HostHeap {
+    /// The host slot of our slot `v` (see `count`): a title slot of the
+    /// identity range, a dynamic one, or a pool one (`alloc`: one is given
+    /// if it has none). `None`: a pool slot without one.
+    fn phys(&self, v: u32, alloc: bool) -> Option<u32> {
+        if v < self.ident {
+            return Some(v);
+        }
+        if v >= self.count {
+            return Some(self.dyn_at + (v - self.count));
+        }
+        let pool = self.pool.as_ref()?;
+        let entry = pool.map.get((v - self.ident) as usize)?;
+        let have = entry.load(std::sync::atomic::Ordering::Acquire);
+        if have != 0 {
+            return Some(have - 1);
+        }
+        if !alloc {
+            return None;
+        }
+        let mut free = pool.free.lock().unwrap_or_else(|e| e.into_inner());
+        // (Another thread may have given it one meanwhile.)
+        let have = entry.load(std::sync::atomic::Ordering::Acquire);
+        if have != 0 {
+            return Some(have - 1);
+        }
+        let frame = crate::frame::current();
+        let p = if free.1 + 1 < pool.len {
+            free.1 += 1;
+            pool.start + free.1 - 1
+        } else if free.0.front().is_some_and(|&(_, at)| at + POOL_REST <= frame) {
+            free.0.pop_front().map(|(p, _)| p)?
+        } else {
+            static FULL: std::sync::Once = std::sync::Once::new();
+            FULL.call_once(|| {
+                tracing::warn!(
+                    slots = pool.len,
+                    "the pool of host view slots is used up: title slots past it read nothing (VICTORY_VIEW_POOL)"
+                )
+            });
+            return None;
+        };
+        entry.store(p + 1, std::sync::atomic::Ordering::Release);
+        drop(free);
+        self.write_remap(v, p);
+        POOLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let given = POOL_GIVEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        // `VICTORY_POOL_STACKS=1`: who asked, for a few of them.
+        if std::env::var_os("VICTORY_POOL_STACKS").is_some()
+            && given > 100_000
+            && given.is_multiple_of(50_000)
+            && given <= 600_000
+        {
+            let bt = std::backtrace::Backtrace::force_capture().to_string();
+            let short: Vec<&str> = bt.lines().filter(|l| l.contains("victory_gpu::")).take(14).collect();
+            tracing::info!(given, title_slot = v, "pool slot asked by:
+{}", short.join("
+"));
+        }
+        if given.is_power_of_two() || given.is_multiple_of(16384) {
+            tracing::info!(
+                given,
+                back = POOL_BACK.load(std::sync::atomic::Ordering::Relaxed),
+                live = POOLED.load(std::sync::atomic::Ordering::Relaxed),
+                frame,
+                title_slot = v,
+                "pool slots given so far"
+            );
+        }
+        Some(p)
+    }
+
+    /// The remap table's entry for title slot `v` says host slot `p`.
+    fn write_remap(&self, v: u32, p: u32) {
+        use victory_shader::emit::{VIEW_REMAP_AT, VIEW_REMAP_END, VIEW_REMAP_FROM};
+        if v < VIEW_REMAP_FROM || v >= VIEW_REMAP_END - 1 {
+            return;
+        }
+        if let Some((_, _, data)) = &self.strides {
+            // SAFETY: inside the mapping (`SLOT_STRIDES_COUNT` dwords); a
+            // single aligned dword, as `write_stride`.
+            unsafe { (*data as *mut u32).add((VIEW_REMAP_AT + v - VIEW_REMAP_FROM) as usize).write_volatile(p) };
+        }
+    }
+
+    /// Pool slot `v` gives its host slot back (made null before).
+    fn unpool(&self, v: u32) {
+        let Some(pool) = self.pool.as_ref() else { return };
+        if v < self.ident || v >= self.count {
+            return;
+        }
+        let Some(entry) = pool.map.get((v - self.ident) as usize) else { return };
+        let mut free = pool.free.lock().unwrap_or_else(|e| e.into_inner());
+        let have = entry.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if have != 0 {
+            self.write_remap(v, self.null);
+            free.0.push_back((have - 1, crate::frame::current()));
+            POOLED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            POOL_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Whether `v` is a pool slot that has no host slot.
+    fn unplaced(&self, v: u32) -> bool {
+        self.pool.is_some() && v >= self.ident && v < self.count && self.phys(v, false).is_none()
+    }
+
+    /// The host slot a shader is given for our slot `v` (a draw's table in
+    /// dynamic slots, the host's memory views): the null slot for a pool
+    /// slot that has none.
+    pub(crate) fn shader_slot(&self, v: u32) -> u32 {
+        self.phys(v, false).unwrap_or(self.null)
+    }
+
+    /// Our slots a draw's table may be bound in place from: below this the
+    /// title's slot is the host's.
+    pub(crate) fn in_place(&self) -> u32 {
+        self.ident
+    }
+
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
+        Self::new_with(sampler, count, None, dynamic_slots_override())
+    }
+
+    fn new_with(
+        sampler: bool,
+        count: u32,
+        null_override: Option<u32>,
+        requested_dynamic: Option<u32>,
+    ) -> Option<Self> {
         let host = host()?;
         let kind = if sampler {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
@@ -2001,16 +2248,24 @@ impl HostHeap {
         // A view heap ends at the null slot shaders clamp view indices to
         // (`probe_view_limit`), whatever the title's own count: the title's
         // slots, then the dynamic ones, then null up to and with that slot.
-        if !sampler {
+        if !sampler && null_override.is_none() {
             probe_view_limit();
         }
         let null = if sampler {
             0
         } else {
-            victory_shader::emit::view_heap_limit()
+            null_override.unwrap_or_else(victory_shader::emit::view_heap_limit)
         };
-        let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
-        let extra = if sampler { 0 } else { dynamic_slots(count, null) };
+        let raw = if sampler || null_override.is_some() {
+            0
+        } else {
+            victory_shader::emit::raw_views()
+        };
+        let extra = if sampler {
+            0
+        } else {
+            dynamic_slots(count, null, requested_dynamic)
+        };
         let (heap, count, size) = if null == 0 {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
@@ -2023,11 +2278,29 @@ impl HostHeap {
             let size = if raw == 0 { null + 1 } else { 2 * raw };
             let fitted = if count + extra <= null {
                 count
+            } else if pooled_heap(sampler, null, raw, extra) {
+                // The title's slots past `null - extra - pool` get pool slots
+                // (`Pool`): all of its count is ours.
+                let ident = null - extra - pool_slots();
+                tracing::info!(
+                    count,
+                    ident,
+                    pool = pool_slots(),
+                    dynamic = extra,
+                    "host view heap capped at {size}: title slots past {ident} get host slots from a pool, looked up by the shaders"
+                );
+                count
             } else {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
                 // them needs remapping. They read the null slot instead.
-                tracing::warn!(count, "host view heap capped at {size}; views past it read a null slot");
-                null - extra
+                let fitted = null - extra;
+                tracing::warn!(
+                    count,
+                    fitted,
+                    dynamic = extra,
+                    "host view heap capped at {size} ({fitted} title + {extra} dynamic slots); views past {fitted} read a null slot"
+                );
+                fitted
             };
             match make(size) {
                 Ok(heap) => (heap, fitted, size),
@@ -2053,6 +2326,21 @@ impl HostHeap {
             u64::from(step),
             sampler,
         ));
+        // With a pool: the title's slots from `ident` on, the pool between the
+        // dynamic slots and the null one.
+        let pooled = null != 0 && count + extra > null && pooled_heap(sampler, null, raw, extra);
+        let (ident, dyn_at, pool) = if pooled {
+            let ident = null - extra - pool_slots();
+            let pool = Pool {
+                start: ident + extra,
+                len: pool_slots(),
+                map: (ident..count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
+                free: Mutex::new((std::collections::VecDeque::new(), 0)),
+            };
+            (ident, ident, Some(pool))
+        } else {
+            (count, count, None)
+        };
         let strides = (!sampler)
             .then(|| {
                 let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
@@ -2062,6 +2350,17 @@ impl HostHeap {
                     std::ptr::write_bytes(data, 0, bytes as usize);
                     buffer.GetGPUVirtualAddress()
                 };
+                // The remap table (`victory_shader::emit::view_remap`): a title
+                // slot of the identity range is its own host slot, the
+                // others null until the pool gives them one.
+                if victory_shader::emit::view_remap() && null != 0 {
+                    use victory_shader::emit::{VIEW_REMAP_AT, VIEW_REMAP_END, VIEW_REMAP_FROM};
+                    for t in VIEW_REMAP_FROM..VIEW_REMAP_END {
+                        let p = if t < ident { t } else { null };
+                        // SAFETY: inside the mapping.
+                        unsafe { (data as *mut u32).add((VIEW_REMAP_AT + t - VIEW_REMAP_FROM) as usize).write(p) };
+                    }
+                }
                 crate::host::name(&buffer, || "element strides by view heap slot".to_owned());
                 Some((buffer, gpu, data as usize))
             })
@@ -2075,6 +2374,10 @@ impl HostHeap {
             cpu,
             step,
             count,
+            ident,
+            dyn_at,
+            pool,
+            null,
             dynamic: extra,
             sampler,
             raw,
@@ -2163,7 +2466,7 @@ impl HostHeap {
                 }
                 while done < end {
                     let n = BLOCK.min(end - done);
-                    host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
+                    host.device.CopyDescriptorsSimple(n, self.cpu_raw(done), start, kind);
                     done += n;
                 }
             }
@@ -3293,6 +3596,16 @@ impl HostHeap {
     }
 
     /// What `tabled` holds for title slot `index`; 0: never a table's.
+    /// Whether title slot `index` is past the host's own slots and a draw
+    /// has ever read it through a table: the title's ring of its draws'
+    /// tables, whose records the draws copy for themselves. They get no pool
+    /// slot when they wait their frames out (a draw that finds its table
+    /// made before does not stamp it again, and every such record was
+    /// given one and back: 80,000 a second).
+    pub(crate) fn pool_tabled(&self, index: u32) -> bool {
+        self.pool.is_some() && index >= self.ident && index < self.count && self.tabled_stamp(index) != 0
+    }
+
     fn tabled_stamp(&self, index: u32) -> u32 {
         self.tabled
             .get(index as usize)
@@ -3343,6 +3656,18 @@ impl HostHeap {
     /// what it holds is the draw's to make ([`HostHeap::copied_tabled`]).
     pub(crate) fn slot_tabled(&self, index: u32) {
         self.tabled_in(index, false, crate::frame::current());
+        // A table's record past the host's own slots: its draw reads its
+        // dynamic copy, so a pool slot it was given goes back (made again if
+        // a shader picks it by index after all, see `mirror`).
+        if index >= self.ident && index < self.count && !self.unplaced(index) {
+            let _held = self.made.lock(index);
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+            null_view(self.at(index));
+            self.put(index);
+            self.write_stride(index, 0);
+            self.unpool(index);
+        }
     }
 
     /// The title slots that hold buffer views.
@@ -3480,6 +3805,9 @@ impl HostHeap {
     /// the host's [`victory_shader::emit::SLOT_STRIDES`] table.
     #[inline]
     fn write_stride(&self, index: u32, word: u32) {
+        let Some(index) = self.phys(index, false) else {
+            return;
+        };
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
@@ -3597,10 +3925,13 @@ impl HostHeap {
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
             self.null_sampler(index);
-        } else {
+        } else if !self.unplaced(index) {
+            // (A pool slot with no host slot shows nothing already: its
+            // table entry is null.)
             null_view(self.at(index));
             self.put(index);
             self.write_stride(index, 0);
+            self.unpool(index);
         }
         self.clear_twin(index);
         self.keep(index, None);
@@ -3772,8 +4103,13 @@ impl HostHeap {
         self.keep(index, None);
     }
 
-    /// The shader-visible handle of slot `index`.
+    /// The shader-visible handle of our slot `index` ([`HostHeap::shader_slot`]).
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        self.gpu_handle_raw(self.shader_slot(index))
+    }
+
+    /// The shader-visible handle of host slot `index` itself.
+    pub(crate) fn gpu_handle_raw(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         // SAFETY: a live shader-visible heap.
         let start = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart().ptr };
         D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -3869,7 +4205,18 @@ impl HostHeap {
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, kind) };
     }
 
+    /// Where the descriptor of our slot `index` is written ([`HostHeap::phys`]:
+    /// a pool slot gets its host slot here; with none left, the pool's last,
+    /// which no shader is pointed at).
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let p = self
+            .phys(index, true)
+            .unwrap_or_else(|| self.pool.as_ref().map_or(index, |pool| pool.start + pool.len - 1));
+        self.cpu_raw(p)
+    }
+
+    /// Host slot `index` itself.
+    fn cpu_raw(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
         }
@@ -4989,6 +5336,37 @@ fn make_twinned(
                 let mut desc = desc.as_ref().map(srv_desc);
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
+                }
+                // Cube array views: the translator reads them as cube arrays
+                // where the code shows one (`victory_shader` `emit/cube.rs`,
+                // `VICTORY_CUBE_ARRAYS`; before, as a 2D array through this
+                // cube array view, reading cube 0 and a face it did not know).
+                // Each distinct shape said once (the first 32), with how many
+                // such views were made: whether the title has any.
+                #[cfg(feature = "diagnostics")]
+                if let Some(d) = desc.as_ref().filter(|d| d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY) {
+                    static SEEN: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+                    static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    // SAFETY: the member its dimension says.
+                    let a = unsafe { d.Anonymous.TextureCubeArray };
+                    // SAFETY: a live resource.
+                    let slices = u32::from(unsafe { texture.GetDesc() }.DepthOrArraySize);
+                    let shape = (a.First2DArrayFace, a.NumCubes, slices);
+                    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                    if (seen.len() < 32 && !seen.contains(&shape)) || n.is_power_of_two() {
+                        if !seen.contains(&shape) {
+                            seen.push(shape);
+                        }
+                        tracing::info!(
+                            made = n,
+                            first_face = a.First2DArrayFace,
+                            cubes = a.NumCubes,
+                            slices,
+                            levels = a.MipLevels,
+                            "a cube array view (shaders read cube 0 of it: the translator takes cube arrays as cubes)"
+                        );
+                    }
                 }
                 // Levels on demand (`crate::tiles`): a texture made level by
                 // level is shown from the first level that is the title's
@@ -6934,6 +7312,560 @@ mod tests {
         assert_eq!(read_stride(s0 + 3), 0);
         assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
+    }
+
+    /// Regression test for the `null < PORTABLE_VIEWS` off-by-one bug: on
+    /// NVIDIA `probe_view_limit` sets `null = PORTABLE_VIEWS - 1 = 999_999`.
+    #[test]
+    fn dynamic_slots_for_portable_and_uncapped_hosts() {
+        let nvidia_null = PORTABLE_VIEWS - 1;
+        assert_eq!(dynamic_slots_for(1_000_000, nvidia_null, None), (DYNAMIC, false));
+        assert_eq!(dynamic_slots_for(1_048_576, nvidia_null, None), (DYNAMIC, false));
+        assert_eq!(dynamic_slots_for(1_000_000, nvidia_null, Some(393_216)), (393_216, false));
+        assert_eq!(dynamic_slots_for(1_000_000, nvidia_null, Some(524_288)), (524_288, false));
+        assert_eq!(
+            dynamic_slots_for(1_000_000, nvidia_null, Some(900_000)),
+            (PORTABLE_DYNAMIC_CAP, true)
+        );
+        assert_eq!(dynamic_slots_for(600_000, nvidia_null, None), (399_998, false));
+        assert_eq!(dynamic_slots_for(4, nvidia_null, None), (PORTABLE_DYNAMIC_CAP, false));
+
+        let amd_null = UNCAPPED_VIEWS - 1;
+        assert_eq!(dynamic_slots_for(1_000_000, amd_null, None), (DYNAMIC << 2, false));
+        assert_eq!(dynamic_slots_for(1_000_000, amd_null, Some(524_288)), (524_288, false));
+
+        assert_eq!(dynamic_slots_for(4, 0, None), (DYNAMIC, false));
+        assert_eq!(dynamic_slots_for(4, 0, Some(393_216)), (393_216, false));
+    }
+
+    /// End-to-end `HostHeap` creation regression test under the NVIDIA
+    /// `PORTABLE_VIEWS` cap (`null == 999_999`).
+    #[test]
+    fn host_heap_honors_dynamic_slots_within_portable_views_cap() {
+        let nvidia_null = PORTABLE_VIEWS - 1;
+        let Some(default_heap) = HostHeap::new_with(false, 1_000_000, Some(nvidia_null), None)
+        else {
+            return;
+        };
+        // SAFETY: live heap query.
+        assert_eq!(unsafe { default_heap.heap.GetDesc().NumDescriptors }, PORTABLE_VIEWS);
+        assert_eq!(default_heap.dynamic, DYNAMIC);
+        // With the remap (`probe_view_limit` on this host turned it on): the
+        // title's whole count is ours, and the identity range ends before the
+        // pool. Without it: the title's slots that fit.
+        // (Other tests switch the remap on and off meanwhile: what this heap
+        // got is what counts.)
+        let fitted = |heap: &HostHeap, extra: u32| if heap.pool.is_some() { 1_000_000 } else { nvidia_null - extra };
+        assert_eq!(default_heap.count, fitted(&default_heap, DYNAMIC));
+        if default_heap.pool.is_some() {
+            assert_eq!(default_heap.in_place(), nvidia_null - DYNAMIC - pool_slots());
+        }
+
+        let raised = HostHeap::new_with(false, 1_000_000, Some(nvidia_null), Some(393_216))
+            .expect("PORTABLE_VIEWS heap with 393,216 dynamic slots");
+        // SAFETY: live heap query.
+        assert_eq!(unsafe { raised.heap.GetDesc().NumDescriptors }, PORTABLE_VIEWS);
+        assert_eq!(raised.dynamic, 393_216);
+        assert_eq!(raised.count, fitted(&raised, 393_216));
+        assert_eq!(raised.dynamic(393_216), Some(raised.count));
+        assert_eq!(raised.dynamic(1), None);
+
+        let capped = HostHeap::new_with(false, 1_000_000, Some(nvidia_null), Some(900_000))
+            .expect("PORTABLE_VIEWS heap with capped dynamic slots");
+        assert_eq!(capped.dynamic, PORTABLE_DYNAMIC_CAP);
+        assert_eq!(capped.count, nvidia_null - PORTABLE_DYNAMIC_CAP);
+        assert_eq!(capped.dynamic(PORTABLE_DYNAMIC_CAP), Some(capped.count));
+    }
+
+    /// A title heap larger than the host's (NVIDIA: 1,245,184 against
+    /// 1,000,000): its slots past the identity range get pool slots, the
+    /// remap table says which, and a slot made null gives its one back.
+    #[test]
+    fn title_slots_past_the_host_heap_get_pool_slots() {
+        use victory_shader::emit::{VIEW_REMAP_AT, VIEW_REMAP_FROM};
+        let nvidia_null = PORTABLE_VIEWS - 1;
+        victory_shader::emit::set_view_remap(true);
+        let Some(heap) = HostHeap::new_with(false, 1_245_184, Some(nvidia_null), None) else {
+            return;
+        };
+        let ident = nvidia_null - DYNAMIC - pool_slots();
+        assert_eq!(heap.count, 1_245_184);
+        assert_eq!(heap.in_place(), ident);
+        let pool_start = ident + DYNAMIC;
+        let entry = |t: u32| {
+            let (_, _, data) = heap.strides.as_ref().unwrap();
+            // SAFETY: inside the mapping.
+            unsafe { (*data as *const u32).add((VIEW_REMAP_AT + t - VIEW_REMAP_FROM) as usize).read() }
+        };
+        // The identity range is itself in the table; the rest null.
+        assert_eq!(entry(VIEW_REMAP_FROM), VIEW_REMAP_FROM);
+        assert_eq!(entry(ident - 1), ident - 1);
+        assert_eq!(entry(1_100_000), nvidia_null);
+        // A dynamic slot is the host's after the identity range.
+        let first = heap.dynamic(2).unwrap();
+        assert_eq!(first, heap.count);
+        assert_eq!(heap.shader_slot(first), ident);
+        // A title slot past the host's heap: none until written.
+        assert_eq!(heap.phys(1_100_000, false), None);
+        assert_eq!(heap.shader_slot(1_100_000), nvidia_null);
+        null_view(heap.at(1_100_000));
+        heap.put(1_100_000);
+        let p = heap.phys(1_100_000, false).unwrap();
+        assert!((pool_start..nvidia_null).contains(&p), "{p}");
+        assert_eq!(entry(1_100_000), p);
+        assert_eq!(heap.phys(1_100_001, true), Some(p + 1));
+        // Made null: its host slot given back, the table null again.
+        heap.make_null(1_100_000);
+        assert_eq!(heap.phys(1_100_000, false), None);
+        assert_eq!(entry(1_100_000), nvidia_null);
+        // Not handed out again at once (lists may still read it).
+        assert_eq!(heap.phys(1_100_002, true), Some(p + 2));
+    }
+
+    /// Subprocess regression test running real `HostHeap::new(false, 1_000_000)`
+    /// with `VICTORY_DYNAMIC_SLOTS=393216` in the environment.
+    #[test]
+    fn host_heap_new_honors_env_dynamic_slots_on_host_device() {
+        const CHILD: &str = "VICTORY_TEST_DYNAMIC_SLOTS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            if let Some(heap) = HostHeap::new(false, 1_000_000) {
+                println!("\nheap-dynamic={} heap-count={}", heap.dynamic, heap.count);
+            } else {
+                println!("\nheap-none");
+            }
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "host_heap_new_honors_env_dynamic_slots_on_host_device",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env("VICTORY_DYNAMIC_SLOTS", "393216")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if stdout.contains("heap-none") {
+            return;
+        }
+        let stats = stdout
+            .split_once("heap-dynamic=")
+            .map(|(_, rest)| rest.lines().next().unwrap_or(rest))
+            .unwrap_or_else(|| panic!("child output missing heap stats: {stdout}"));
+        assert!(
+            stats.starts_with("393216 "),
+            "HostHeap::new ignored VICTORY_DYNAMIC_SLOTS=393216: heap-dynamic={stats}"
+        );
+    }
+
+    /// D3D12 hardware + WARP OOB raw-view clamp test exercising `raw_view_range`
+    /// and `HostHeap::{raw_at, raw_uav_at}` with zero D3D12 debug layer errors.
+    #[test]
+    fn raw_view_clamp_bounds_srv_and_uav_on_hardware_and_warp() {
+        use crate::host::transition;
+        use crate::indirect::tests::WarpHarness;
+        use windows::core::{Interface, s};
+
+        const SHADER: &str = r#"
+#define RS "DescriptorTable(SRV(t0), UAV(u0), UAV(u1))"
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+RWByteAddressBuffer out_buf : register(u1);
+[RootSignature(RS)]
+[numthreads(4, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    uint i = tid.x;
+    out_buf.Store(i * 4, src.Load(i * 4));
+    dst.Store(i * 4, 0x11111111u * (i + 1));
+}
+"#;
+        let debug = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DEBUG");
+        if debug {
+            let _ = host();
+        }
+        let code = crate::host::compile(SHADER, s!("main"), s!("cs_5_1"))
+            .expect("raw clamp test shader compiles");
+
+        let mut ran = 0;
+        for (label, software) in [("hardware", false), ("warp", true)] {
+            let Some(mut harness) = WarpHarness::on(software) else {
+                eprintln!("no {label} D3D12 device; skipped");
+                continue;
+            };
+            // SAFETY: plain D3D12 test resource, descriptor, and dispatch setup.
+            unsafe {
+                if let Ok(queue) = harness.device.cast::<ID3D12InfoQueue>() {
+                    queue.ClearStoredMessages();
+                }
+                let root: ID3D12RootSignature =
+                    harness.device.CreateRootSignature(0, &code).unwrap();
+                let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&Some(root.clone())),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                };
+                let pso: ID3D12PipelineState =
+                    harness.device.CreateComputePipelineState(&pso_desc).unwrap();
+
+                let make_buf = |heap_type, width, flags, state| -> ID3D12Resource {
+                    let mut res: Option<ID3D12Resource> = None;
+                    harness
+                        .device
+                        .CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES {
+                                Type: heap_type,
+                                ..Default::default()
+                            },
+                            D3D12_HEAP_FLAG_NONE,
+                            &D3D12_RESOURCE_DESC {
+                                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                                Width: width,
+                                Height: 1,
+                                DepthOrArraySize: 1,
+                                MipLevels: 1,
+                                SampleDesc: DXGI_SAMPLE_DESC {
+                                    Count: 1,
+                                    Quality: 0,
+                                },
+                                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                Flags: flags,
+                                ..Default::default()
+                            },
+                            state,
+                            None,
+                            &mut res,
+                        )
+                        .unwrap();
+                    res.unwrap()
+                };
+
+                let src_buf = make_buf(
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    100,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                let dst_buf = make_buf(
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    100,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                let out_buf = make_buf(
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    64,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                );
+                let upload_src = make_buf(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    256,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                let upload_dst = make_buf(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    256,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                let readback = make_buf(
+                    D3D12_HEAP_TYPE_READBACK,
+                    256,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+
+                let mut up_src_ptr = std::ptr::null_mut();
+                upload_src.Map(0, None, Some(&mut up_src_ptr)).unwrap();
+                let mut up_dst_ptr = std::ptr::null_mut();
+                upload_dst.Map(0, None, Some(&mut up_dst_ptr)).unwrap();
+                for i in 0..25u32 {
+                    up_src_ptr.cast::<u32>().add(i as usize).write(0xAAAA_0000 + i);
+                    up_dst_ptr.cast::<u32>().add(i as usize).write(0x5555_0000 + i);
+                }
+
+                let heap: ID3D12DescriptorHeap = harness
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 3,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .unwrap();
+                let step = harness
+                    .device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    as usize;
+                let cpu0 = heap.GetCPUDescriptorHandleForHeapStart();
+                let cpu_at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: cpu0.ptr + i * step,
+                };
+
+                harness.list.CopyBufferRegion(&src_buf, 0, &upload_src, 0, 100);
+                harness.list.ResourceBarrier(&[transition(
+                    &src_buf,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+                harness.submit_and_wait();
+
+                let out_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: 16,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                harness.device.CreateUnorderedAccessView(
+                    &out_buf,
+                    None::<&ID3D12Resource>,
+                    Some(&out_uav),
+                    cpu_at(2),
+                );
+
+                let cases: &[(&str, u64, u64, [u32; 4], &[(usize, u32)])] = &[
+                    (
+                        "shortened_tail",
+                        96,
+                        16,
+                        [0xAAAA_0018, 0, 0, 0],
+                        &[(24, 0x1111_1111)],
+                    ),
+                    ("past_end", 112, 16, [0, 0, 0, 0], &[]),
+                    ("unaligned", 4, 16, [0, 0, 0, 0], &[]),
+                    (
+                        "in_bounds",
+                        16,
+                        16,
+                        [0xAAAA_0004, 0xAAAA_0005, 0xAAAA_0006, 0xAAAA_0007],
+                        &[
+                            (4, 0x1111_1111),
+                            (5, 0x2222_2222),
+                            (6, 0x3333_3333),
+                            (7, 0x4444_4444),
+                        ],
+                    ),
+                ];
+
+                let local_srv_counts = [const { AtomicU64::new(0) }; 4];
+                let local_uav_counts = [const { AtomicU64::new(0) }; 4];
+
+                for &(case_name, offset, len, want_read, want_writes) in cases {
+                    match raw_view_range(&src_buf, offset, len, &local_srv_counts) {
+                        Some(r) => {
+                            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R32_TYPELESS,
+                                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Buffer: D3D12_BUFFER_SRV {
+                                        FirstElement: r.first,
+                                        NumElements: r.elements,
+                                        StructureByteStride: 0,
+                                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                                    },
+                                },
+                            };
+                            harness
+                                .device
+                                .CreateShaderResourceView(&src_buf, Some(&desc), cpu_at(0));
+                        }
+                        None => {
+                            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R32_TYPELESS,
+                                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Buffer: D3D12_BUFFER_SRV {
+                                        NumElements: 1,
+                                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                                        ..Default::default()
+                                    },
+                                },
+                            };
+                            harness.device.CreateShaderResourceView(
+                                None::<&ID3D12Resource>,
+                                Some(&desc),
+                                cpu_at(0),
+                            );
+                        }
+                    }
+                    match raw_view_range(&dst_buf, offset, len, &local_uav_counts) {
+                        Some(r) => {
+                            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                                Format: DXGI_FORMAT_R32_TYPELESS,
+                                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                    Buffer: D3D12_BUFFER_UAV {
+                                        FirstElement: r.first,
+                                        NumElements: r.elements,
+                                        StructureByteStride: 0,
+                                        CounterOffsetInBytes: 0,
+                                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                                    },
+                                },
+                            };
+                            harness.device.CreateUnorderedAccessView(
+                                &dst_buf,
+                                None::<&ID3D12Resource>,
+                                Some(&desc),
+                                cpu_at(1),
+                            );
+                        }
+                        None => {
+                            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                                Format: DXGI_FORMAT_R32_TYPELESS,
+                                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                    Buffer: D3D12_BUFFER_UAV {
+                                        NumElements: 1,
+                                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                                        ..Default::default()
+                                    },
+                                },
+                            };
+                            harness.device.CreateUnorderedAccessView(
+                                None::<&ID3D12Resource>,
+                                None::<&ID3D12Resource>,
+                                Some(&desc),
+                                cpu_at(1),
+                            );
+                        }
+                    }
+
+                    harness.list.CopyBufferRegion(&dst_buf, 0, &upload_dst, 0, 100);
+                    harness.list.ResourceBarrier(&[transition(
+                        &dst_buf,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+
+                    harness.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                    harness.list.SetComputeRootSignature(&root);
+                    harness.list.SetPipelineState(&pso);
+                    harness.list.SetComputeRootDescriptorTable(
+                        0,
+                        heap.GetGPUDescriptorHandleForHeapStart(),
+                    );
+                    harness.list.Dispatch(1, 1, 1);
+
+                    harness.list.ResourceBarrier(&[
+                        transition(
+                            &out_buf,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        ),
+                        transition(
+                            &dst_buf,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        ),
+                    ]);
+                    harness.list.CopyBufferRegion(&readback, 0, &out_buf, 0, 16);
+                    harness.list.CopyBufferRegion(&readback, 16, &dst_buf, 0, 100);
+                    harness.list.ResourceBarrier(&[
+                        transition(
+                            &out_buf,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        ),
+                        transition(
+                            &dst_buf,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        ),
+                    ]);
+                    harness.submit_and_wait();
+
+                    let mut rb_ptr = std::ptr::null_mut();
+                    readback.Map(0, None, Some(&mut rb_ptr)).unwrap();
+                    let got_read = std::slice::from_raw_parts(rb_ptr.cast::<u32>(), 4);
+                    assert_eq!(got_read, want_read, "{label} {case_name}: SRV read mismatch");
+                    let got_dst = std::slice::from_raw_parts(rb_ptr.cast::<u32>().add(4), 25);
+                    for (idx, &val) in got_dst.iter().enumerate() {
+                        let expected = want_writes
+                            .iter()
+                            .find(|&&(w_idx, _)| w_idx == idx)
+                            .map_or(0x5555_0000 + idx as u32, |&(_, w_val)| w_val);
+                        assert_eq!(val, expected, "{label} {case_name}: dst dword {idx} mismatch");
+                    }
+                    readback.Unmap(0, None);
+                }
+
+                assert_eq!(
+                    local_srv_counts.each_ref().map(|c| c.load(Ordering::Relaxed)),
+                    [1, 1, 0, 1],
+                    "{label}: SRV clamp counts"
+                );
+                assert_eq!(
+                    local_uav_counts.each_ref().map(|c| c.load(Ordering::Relaxed)),
+                    [1, 1, 0, 1],
+                    "{label}: UAV clamp counts"
+                );
+
+                if let Ok(queue) = harness.device.cast::<ID3D12InfoQueue>() {
+                    let mut severities = [
+                        D3D12_MESSAGE_SEVERITY_CORRUPTION,
+                        D3D12_MESSAGE_SEVERITY_ERROR,
+                    ];
+                    let filter = D3D12_INFO_QUEUE_FILTER {
+                        AllowList: D3D12_INFO_QUEUE_FILTER_DESC {
+                            NumSeverities: severities.len() as u32,
+                            pSeverityList: severities.as_mut_ptr(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    queue.PushRetrievalFilter(&filter).unwrap();
+                    assert_eq!(
+                        queue.GetNumStoredMessagesAllowedByRetrievalFilter(),
+                        0,
+                        "{label}: D3D12 debug layer errors"
+                    );
+                    queue.PopRetrievalFilter();
+                } else {
+                    assert!(
+                        !debug,
+                        "{label}: expected D3D12 info queue under VICTORY_D3D12_DEBUG=1"
+                    );
+                }
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no D3D12 device available for raw view clamp test");
+
+        if let (Some(h), Some(host_dev)) = (HostHeap::new(false, 4), host())
+            && let Some(buf) = host_dev.uav_buffer(100)
+        {
+            let before = raw_view_counts();
+            let slot = h.dynamic(2).expect("two dynamic slots");
+            for (off, len) in [(112, 16), (96, 16), (0, 1), (4, 16)] {
+                h.raw_at(slot, &buf, off, len);
+                h.raw_uav_at(slot + 1, &buf, off, len);
+            }
+            let after = raw_view_counts();
+            for kind in 0..2 {
+                for cut in 0..4 {
+                    assert!(
+                        after[kind][cut] > before[kind][cut],
+                        "raw_view_counts()[{kind}][{cut}] did not increment: before={before:?} after={after:?}"
+                    );
+                }
+            }
+            h.release(h.id(), slot, 2);
+        }
     }
 }
 
