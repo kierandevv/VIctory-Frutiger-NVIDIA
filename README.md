@@ -382,6 +382,35 @@ A tree of other people's work with a little on top; the history is kept.
   [discussion #520](https://github.com/trustno1-coder/VIctory-NVIDIA/discussions/520):
   [DueTonight](https://github.com/DueTonight) and
   [mikan123pro](https://github.com/mikan123pro).
+- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**
+  by trustno1-coder: the base of this repository (its `main` at 8fc22547).
+- **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** by
+  ReTerryDavis: many fixes ported from it (indirect mesh records, geometry
+  programs as geometry shaders, large mesh programs split into host groups,
+  saturating float conversions and other ALU fixes, sampler mirror-once modes,
+  texture layouts, pipeline stream subobjects, cache-only pipeline syncs), and
+  the reflection stand-in that the reflection caps for indoor floors and glass
+  follow (f7126d95).
+- Pull requests to VIctory-NVIDIA applied here:
+  [#33](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/33) by
+  [Ahyildiz](https://github.com/Ahyildiz),
+  [#48](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/48) by
+  [Vladimir-Human](https://github.com/Vladimir-Human),
+  [#63](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/63) by
+  [wasonidas](https://github.com/wasonidas),
+  [#82](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/82) by
+  [vvzxcvv](https://github.com/vvzxcvv),
+  [#326](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/326) by
+  [wike1701](https://github.com/wike1701),
+  [#348](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/348) by
+  [grosterr](https://github.com/grosterr),
+  [#393](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/393) by
+  [tippythetaidum](https://github.com/tippythetaidum) and
+  [#475](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/475) by
+  [s0ngo73](https://github.com/s0ngo73).
+- The card steps' check of constants written after sending
+  (`VICTORY_CARD_STEPS_LEARN`, VIctory-NVIDIA commit fc0a4836) by
+  [Jrjy3](https://github.com/Jrjy3).
 - NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time
   from a folder you supply.
 - Much of this fork's code was written with
