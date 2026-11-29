@@ -623,30 +623,61 @@ fn shown_mut() -> RwLockWriteGuard<'static, Shown> {
 impl Shown {
     fn note(&mut self, base: usize, len: usize, slice: &Slice) {
         let section = Arc::as_ptr(&slice.section) as usize;
+        // (`pool_watch`: the pages no view showed before this one.)
+        let watching = pool_watch::on() && len < pool_watch::BIG;
+        if pool_watch::on() && len >= pool_watch::BIG {
+            pool_watch::big_view();
+        }
+        let fresh: Vec<usize> = if watching {
+            (0..len / PAGE).map(|k| slice.index + k).filter(|&i| !self.shows(section, i)).collect()
+        } else {
+            Vec::new()
+        };
         if len / PAGE > SHORT {
             self.long.push((base, len, section, slice.index));
-            return;
+        } else {
+            for k in 0..len / PAGE {
+                self.pages.entry((section, slice.index + k)).or_default().push(base + k * PAGE);
+            }
         }
-        for k in 0..len / PAGE {
-            self.pages.entry((section, slice.index + k)).or_default().push(base + k * PAGE);
+        for index in fresh {
+            pool_watch::came(&slice.section, index);
         }
     }
 
     fn forget(&mut self, base: usize, len: usize, slice: &Slice) {
+        let section = Arc::as_ptr(&slice.section) as usize;
         if len / PAGE > SHORT {
             self.long.retain(|view| view.0 != base);
-            return;
-        }
-        let section = Arc::as_ptr(&slice.section) as usize;
-        for k in 0..len / PAGE {
-            let key = (section, slice.index + k);
-            if let Some(at) = self.pages.get_mut(&key) {
-                at.retain(|&at| at != base + k * PAGE);
-                if at.is_empty() {
-                    self.pages.remove(&key);
+        } else {
+            for k in 0..len / PAGE {
+                let key = (section, slice.index + k);
+                if let Some(at) = self.pages.get_mut(&key) {
+                    at.retain(|&at| at != base + k * PAGE);
+                    if at.is_empty() {
+                        self.pages.remove(&key);
+                    }
                 }
             }
         }
+        // (`pool_watch`: the pages no view shows any more.)
+        if pool_watch::on() && len < pool_watch::BIG {
+            for index in (0..len / PAGE).map(|k| slice.index + k) {
+                if !self.shows(section, index) {
+                    pool_watch::went(&slice.section, index);
+                }
+            }
+        }
+    }
+
+    /// Whether a view of the title under [`pool_watch::BIG`] shows page
+    /// `index` of `section`.
+    fn shows(&self, section: usize, index: usize) -> bool {
+        self.pages.contains_key(&(section, index))
+            || self
+                .long
+                .iter()
+                .any(|&(_, len, of, first)| of == section && len < pool_watch::BIG && (first..first + len / PAGE).contains(&index))
     }
 
     /// Where the title sees the page at `slice`: addresses and bytes.
@@ -1076,6 +1107,7 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     if len == 0 {
         return;
     }
+    pool_watch::loaded(pages, offset, len);
     for (at, bytes) in shown_at(pages, offset, len) {
         if stream_notice() {
             victory_gpu::kernel_will_write(at, bytes);
@@ -2884,6 +2916,272 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemTransferMemory),
         ])
         .collect(),
+    }
+}
+
+/// A census of the title's page pool (`VICTORY_POOL_WATCH=1`; off unless asked
+/// for; it reads pages, so for a measurement only): whether a page of a section
+/// of a gigabyte or more that no view of the title shows any more (views of a
+/// gigabyte or more, the pool's own, not counted) comes back to a view with its
+/// bytes as they were, or written while it was away or soon after.
+///
+/// The title asks for its 6.1 GB tile pool in one call and never frees a page
+/// of it; its own count of the pool in use (2.8 GB) is what its views show,
+/// while 5.4 GB of the section are in memory. Letting go of the pages no view
+/// shows (their bytes) is safe only if the title writes them again before it
+/// reads them; this tells how they come back.
+mod pool_watch {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Arc, LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+
+    use super::{PAGE, Section};
+
+    /// Sections of this size or more are watched; views of this size or more
+    /// do not count as showing a page.
+    pub(super) const BIG: usize = 1 << 30;
+
+    pub(super) fn on() -> bool {
+        static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_POOL_WATCH").is_some_and(|v| v == "1"));
+        *ON
+    }
+
+    /// How long after a page comes back its bytes are looked at again.
+    const AFTER: Duration = Duration::from_secs(2);
+
+    /// Counters since the last line: [0] pages that went (no view any more),
+    /// [1..5] came back after under 0.1 s, 1 s, 10 s, more, with their bytes
+    /// as they were; [5..9] the same, written while away; [9] of those as they
+    /// were, written within `AFTER` of coming back; [10] not; [11] pages that
+    /// could not be read (not committed) when they went; [12] views of a
+    /// gigabyte or more noted.
+    /// [13..17] of those not all written within 2 s, at 15 s: all written,
+    /// what is left as it was all zeros, some non-zero parts as they were,
+    /// none written.
+    static COUNTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+
+    struct Away {
+        since: Instant,
+        hash: Option<u64>,
+    }
+
+    struct State {
+        /// Pages with no view, by section and index.
+        away: HashMap<(usize, usize), Away>,
+        /// Pages that came back with their bytes as they were: when to look
+        /// again, the section, the index, the bytes' hash then.
+        later: VecDeque<(Instant, Arc<Section>, usize, [(u64, bool); 16], bool)>,
+        /// The 4 KiB parts DirectStorage wrote of each page since it went
+        /// from every view.
+        loaded: HashMap<(usize, usize), u16>,
+    }
+
+    static STATE: LazyLock<Mutex<State>> =
+        LazyLock::new(|| Mutex::new(State { away: HashMap::new(), later: VecDeque::new(), loaded: HashMap::new() }));
+
+    /// The hash of page `index`'s bytes, read through the section's window
+    /// (`None`: not readable, not committed).
+    fn hash(section: &Section, index: usize) -> Option<u64> {
+        parts(section, index).map(|p| p.iter().fold(0u64, |h, &x| (h ^ x.0).wrapping_mul(0x0000_0100_0000_01b3)))
+    }
+
+    /// Of each 4 KiB of page `index`: the hash of its bytes, and whether they
+    /// are all zero.
+    fn parts(section: &Section, index: usize) -> Option<[(u64, bool); 16]> {
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let base = *section.window.get()?;
+        if base == 0 || index >= section.pages {
+            return None;
+        }
+        let mut bytes = vec![0u64; PAGE / 8];
+        let mut read = 0usize;
+        // SAFETY: our own process; the call fails, not faults, on memory not there.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                (base + index * PAGE) as *const _,
+                bytes.as_mut_ptr().cast(),
+                PAGE,
+                &mut read,
+            )
+        } != 0;
+        if !ok || read != PAGE {
+            return None;
+        }
+        let mut out = [(0u64, true); 16];
+        for (part, words) in out.iter_mut().zip(bytes.chunks(512)) {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &w in words {
+                h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29);
+            }
+            *part = (h, words.iter().all(|&w| w == 0));
+        }
+        Some(out)
+    }
+
+    fn watched(section: &Section) -> bool {
+        on() && section.pages * PAGE >= BIG
+    }
+
+    /// No view of the title shows page `index` of `section` any more.
+    pub(super) fn went(section: &Arc<Section>, index: usize) {
+        if !watched(section) {
+            return;
+        }
+        started();
+        let hash = hash(section, index);
+        COUNTS[0].fetch_add(1, Relaxed);
+        if hash.is_none() {
+            COUNTS[11].fetch_add(1, Relaxed);
+        }
+        let key = (Arc::as_ptr(section) as usize, index);
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        s.away.insert(key, Away { since: Instant::now(), hash });
+        s.loaded.insert(key, 0);
+    }
+
+    /// A view of the title shows page `index` of `section` again.
+    pub(super) fn came(section: &Arc<Section>, index: usize) {
+        if !watched(section) {
+            return;
+        }
+        let key = (Arc::as_ptr(section) as usize, index);
+        let Some(away) = STATE.lock().unwrap_or_else(|e| e.into_inner()).away.remove(&key) else {
+            return;
+        };
+        let now = hash(section, index);
+        let gone = away.since.elapsed();
+        let bucket = match gone.as_millis() {
+            0..100 => 0,
+            100..1000 => 1,
+            1000..10_000 => 2,
+            _ => 3,
+        };
+        let same = now == away.hash;
+        COUNTS[if same { 1 } else { 5 } + bucket].fetch_add(1, Relaxed);
+        if same && now.is_some() && let Some(p) = parts(section, index) {
+            STATE.lock().unwrap_or_else(|e| e.into_inner()).later.push_back((Instant::now() + AFTER, section.clone(), index, p, false));
+        }
+    }
+
+    /// DirectStorage put bytes `[offset, offset + len)` of `pages` in.
+    pub(super) fn loaded(pages: &[usize], offset: usize, len: usize) {
+        if !on() {
+            return;
+        }
+        let Some(runs) = super::runs(pages, offset, len) else { return };
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        // Bytes from the first page's start, over the pages of the runs in turn.
+        let (from, to) = (offset % PAGE, offset % PAGE + len);
+        let mut at = 0;
+        for (slice, n) in &runs {
+            if slice.section.pages * PAGE >= BIG {
+                let section = Arc::as_ptr(&slice.section) as usize;
+                for k in 0..*n {
+                    let (start, end) = ((at + k) * PAGE, (at + k + 1) * PAGE);
+                    let (a, b) = (from.max(start), to.min(end));
+                    if a >= b {
+                        continue;
+                    }
+                    let (first, last) = ((a - start) / 4096, (b - start).div_ceil(4096));
+                    let mask = ((1u32 << last) - (1u32 << first)) as u16;
+                    if let Some(m) = s.loaded.get_mut(&(section, slice.index + k)) {
+                        *m |= mask;
+                    }
+                }
+            }
+            at += n;
+        }
+    }
+
+    /// A view of a gigabyte or more was noted.
+    pub(super) fn big_view() {
+        if on() {
+            COUNTS[12].fetch_add(1, Relaxed);
+        }
+    }
+
+    fn started() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = std::thread::Builder::new().name("victory-pool-watch".into()).spawn(|| {
+                let mut line = Instant::now();
+                loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let due: Vec<(Arc<Section>, usize, [(u64, bool); 16], bool)> = {
+                        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut due = Vec::new();
+                        // (Two queues in one: the 15 s checks come after the 2 s ones.)
+                        let mut keep = VecDeque::new();
+                        while let Some(l) = s.later.pop_front() {
+                            if l.0 <= Instant::now() {
+                                due.push((l.1, l.2, l.3, l.4));
+                            } else {
+                                keep.push_back(l);
+                            }
+                        }
+                        s.later = keep;
+                        due
+                    };
+                    for (section, index, before, last) in due {
+                        let Some(now) = parts(&section, index) else { continue };
+                        let changed = before.iter().zip(&now).filter(|(b, n)| b.0 != n.0).count();
+                        // Parts as they were and not zeros: bytes from before it went that may be read.
+                        let loaded = STATE
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .loaded
+                            .get(&(Arc::as_ptr(&section) as usize, index))
+                            .copied()
+                            .unwrap_or(0);
+                        // As they were, not zeros, and not loaded again since the page went:
+                        // bytes the title may read from before.
+                        let kept = before
+                            .iter()
+                            .zip(&now)
+                            .enumerate()
+                            .filter(|(i, (b, n))| b.0 == n.0 && !b.1 && loaded >> i & 1 == 0)
+                            .count();
+                        if !last {
+                            COUNTS[if changed == 16 { 9 } else { 10 }].fetch_add(1, Relaxed);
+                            if changed < 16 {
+                                STATE.lock().unwrap_or_else(|e| e.into_inner()).later.push_back((
+                                    Instant::now() + Duration::from_secs(13),
+                                    section.clone(),
+                                    index,
+                                    before,
+                                    true,
+                                ));
+                            }
+                        } else {
+                            COUNTS[match (changed, kept) {
+                                (16, _) => 13,
+                                (_, 0) => 14,
+                                (0, _) => 16,
+                                _ => 15,
+                            }]
+                            .fetch_add(1, Relaxed);
+                        }
+                    }
+                    if line.elapsed() >= Duration::from_secs(10) {
+                        line = Instant::now();
+                        let c: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Relaxed)).collect();
+                        let (away, old) = {
+                            let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                            let old = s.away.values().filter(|a| a.since.elapsed() >= Duration::from_secs(10)).count();
+                            (s.away.len(), old)
+                        };
+                        tracing::info!(
+                            "page pool census, last 10 s (VICTORY_POOL_WATCH): {} pages went from every view ({} not readable); came back as they were after <0.1/<1/<10/more s: {}/{}/{}/{}, written while away: {}/{}/{}/{}; of those back as they were, all of it written within 2 s after: {}, not all: {} (at 15 s: all written {}, the rest zeros {}, non-zero parts as they were and not loaded again {}, nothing written {}); pages away now: {} ({} MB), away 10 s or more: {} ({} MB); views of 1 GB or more noted: {}",
+                            c[0], c[11], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[13], c[14], c[15], c[16],
+                            away, away * PAGE >> 20, old, old * PAGE >> 20, c[12]
+                        );
+                    }
+                }
+            });
+        });
     }
 }
 

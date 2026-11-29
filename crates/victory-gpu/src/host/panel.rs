@@ -51,9 +51,15 @@ pub(super) fn shown() -> &'static AtomicBool {
 /// F3 was pressed since the last call, with one of our windows in front.
 fn pressed() -> bool {
     static DOWN: AtomicBool = AtomicBool::new(false);
+    key_pressed(VK_F3, &DOWN)
+}
+
+/// Key `vk` was pressed since the last call (`down`: its state then), with
+/// one of our windows in front.
+pub(super) fn key_pressed(vk: u16, down_before: &AtomicBool) -> bool {
     // SAFETY: a plain query.
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;
-    if DOWN.swap(down, Ordering::Relaxed) || !down {
+    let down = unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+    if down_before.swap(down, Ordering::Relaxed) || !down {
         return false;
     }
     let mut process = 0;
@@ -121,12 +127,12 @@ fn painted(lines: &[String], shape: Shape, scale: u32, colours: [&[u8]; 2], pitc
 /// The counters read for it. They grow, and go back to 0 with the frame-rate
 /// line (right behind a look of ours).
 #[derive(Clone, Copy, Default)]
-struct Counters([u64; COUNTERS]);
+pub(super) struct Counters([u64; COUNTERS]);
 
-const COUNTERS: usize = 11;
+pub(super) const COUNTERS: usize = 11;
 
 impl Counters {
-    fn now() -> Counters {
+    pub(super) fn now() -> Counters {
         use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
         #[cfg(feature = "diagnostics")]
         let recording = crate::copystat::peek(crate::copystat::C::RecordNs);
@@ -149,7 +155,7 @@ impl Counters {
     }
 
     /// What came since `before`, per frame.
-    fn since(self, before: Counters, frames: f64) -> [f64; COUNTERS] {
+    pub(super) fn since(self, before: Counters, frames: f64) -> [f64; COUNTERS] {
         let mut out = [0.0; COUNTERS];
         for (i, out) in out.iter_mut().enumerate() {
             let (was, is) = (before.0[i], self.0[i]);
@@ -208,8 +214,10 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
 }
 
 /// The buffers of a box that size and format.
-struct Buffers {
+pub(super) struct Buffers {
     shape: Shape,
+    /// The picture's size in pixels.
+    pixels: (u32, u32),
     format: DXGI_FORMAT,
     scale: u32,
     pitch: u32,
@@ -226,7 +234,16 @@ unsafe impl Send for Buffers {}
 
 impl Buffers {
     fn new(host: &Host, shape: Shape, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let (width, height) = size(shape, scale);
+        Buffers::sized(host, shape, size(shape, scale), format, scale)
+    }
+
+    /// Buffers of a picture of `(width, height)` pixels (`shape` and `scale`
+    /// only told back).
+    pub(super) fn of_pixels(host: &Host, (width, height): (u32, u32), format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
+        Buffers::sized(host, Shape { columns: 0, lines: 0 }, (width, height), format, scale)
+    }
+
+    fn sized(host: &Host, shape: Shape, (width, height): (u32, u32), format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
         let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
@@ -251,22 +268,38 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { shape, format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
+        Some(Buffers { shape, pixels: (width, height), format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
     }
 
     fn write(&mut self, lines: &[String]) {
         let Some(colours) = colours(self.format) else { return };
         let picture = painted(lines, self.shape, self.scale, colours, self.pitch as usize);
+        self.write_picture(&picture);
+    }
+
+    /// Bytes per row of the picture.
+    pub(super) fn pitch(&self) -> usize {
+        self.pitch as usize
+    }
+
+    /// What the buffers were made for.
+    pub(super) fn made_for(&self) -> (DXGI_FORMAT, u32, (u32, u32)) {
+        (self.format, self.scale, self.pixels)
+    }
+
+    /// A picture of rows of [`Buffers::pitch`] bytes, at most as many as it has.
+    pub(super) fn write_picture(&mut self, picture: &[u8]) {
+        let len = picture.len().min(self.pitch as usize * self.pixels.1 as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
-        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, len) };
         self.fresh = true;
     }
 
     /// Records the copy of the box onto `back` (of `width` x `height`, in the
     /// state to be copied into), its upper left corner at `at`.
-    fn copy(&mut self, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, at: (u32, u32), (width, height): (u32, u32)) {
-        let (w, h) = size(self.shape, self.scale);
+    pub(super) fn copy(&mut self, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, at: (u32, u32), (width, height): (u32, u32)) {
+        let (w, h) = self.pixels;
         if at.0 >= width || at.1 >= height {
             return;
         }

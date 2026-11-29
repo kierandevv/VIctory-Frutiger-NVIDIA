@@ -4212,6 +4212,8 @@ mod card_steps;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 mod font;
+mod fpscard;
+mod handed;
 mod menu;
 mod panel;
 mod place;
@@ -4688,6 +4690,7 @@ impl Host {
         };
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         state.0 += 1;
+        handed::before_send();
         // SAFETY: our queue and the clock's fence.
         let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
         if let Some((since, worked_then)) = state.1.take() {
@@ -4926,6 +4929,7 @@ impl Host {
                         }
                     }
                     list.Close()?;
+                    handed::before_send();
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
@@ -5292,6 +5296,7 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                handed::before_send();
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
                 drop(order);
@@ -5586,6 +5591,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    handed::before_send();
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
@@ -6285,6 +6291,7 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            handed::before_send();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -6342,6 +6349,7 @@ impl Host {
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
+            handed::before_send();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
@@ -7652,7 +7660,7 @@ impl HostList {
     /// As [`HostList::defer_fill`], for the beginning of a buffer
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
-        let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone()));
+        let to = card_steps::buffer_fills().then(|| card_steps::FillTo::Buffer(buffer.clone()));
         self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
     }
 
@@ -7711,7 +7719,7 @@ impl HostList {
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        let (buffer, data) = if card_steps::buffer_fills() { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -9647,6 +9655,8 @@ struct Presenter {
     composer: Option<crate::compose::Composer>,
     /// The numbers panel (F3), in every build.
     panel: panel::Panel,
+    /// The frame card (F2), in every build.
+    fps_card: fpscard::FrameCard,
     /// What the card does for frame generation, for the first seconds.
     notice: panel::Notice,
     /// The F1 settings menu.
@@ -10236,6 +10246,8 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        // The swap chain is used again only after a present handed off returned.
+        handed::presented();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
@@ -10458,6 +10470,7 @@ impl Host {
                 crate::popwatch::take(&self.device, list, texture)
             };
             p.panel.draw(self, copy, &back, (width, height), format);
+            p.fps_card.draw(self, copy, &back, (width, height), format);
             p.notice.draw(self, copy, &back, (width, height), format);
             p.menu.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
@@ -10491,6 +10504,20 @@ impl Host {
                 (texture, state_u32),
                 composed && overlay.is_some(),
             );
+            // With the present on its own thread and frame generation's
+            // inputs copied by Streamline into this list (`handed`, mode 2):
+            // the markers, constants and tags now, before the list closes.
+            let early = handed::copies().then(|| {
+                crate::streamline::present_begins(
+                    frame,
+                    crate::streamline::Planes {
+                        base: (texture, state_u32),
+                        overlay: overlay.filter(|_| composed),
+                        size: [width, height],
+                    },
+                    Some(list.as_raw()),
+                )
+            });
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -10517,15 +10544,37 @@ impl Host {
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
             // Frame generation: the frame's markers, constants and tags.
-            let presenting = crate::streamline::present_begins(
-                frame,
-                crate::streamline::Planes {
-                    base: (texture, state_u32),
-                    overlay: overlay.filter(|_| composed),
-                    size: [width, height],
-                },
-            );
+            let presenting = match early {
+                Some(presenting) => presenting,
+                None => crate::streamline::present_begins(
+                    frame,
+                    crate::streamline::Planes {
+                        base: (texture, state_u32),
+                        overlay: overlay.filter(|_| composed),
+                        size: [width, height],
+                    },
+                    None,
+                ),
+            };
             let called = crate::streamline::present_called(&presenting);
+            if handed::tearing_refused() {
+                p.presents_tearing = false;
+            }
+            if presenting.is_some() && handed::on() {
+                // Frame generation's present, which waits: on its own thread
+                // (`handed`), while this one prepares what comes next.
+                handed::hand(&p.swap_chain, p.presents_tearing, frame, presenting, called);
+                showing.next("the frame meter");
+                p.panel.frame(p.meter.line_due());
+                p.fps_card.frame(p.meter.line_due());
+                p.menu.frame();
+                p.meter.frame(p.hwnd);
+                showing.end();
+                #[cfg(feature = "diagnostics")]
+                return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+                #[cfg(not(feature = "diagnostics"))]
+                return Some(false);
+            }
             let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
             if shown.is_err() && p.presents_tearing {
                 // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
@@ -10541,6 +10590,7 @@ impl Host {
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
+            p.fps_card.frame(p.meter.line_due());
             p.menu.frame();
             p.meter.frame(p.hwnd);
             showing.end();
@@ -10555,6 +10605,7 @@ impl Host {
     /// sent has run (`victory upscaler-check`: before Streamline is shut
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
+        handed::presented();
         settle_now(WHY_SYNC);
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -10635,6 +10686,7 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
+                fps_card: fpscard::FrameCard::new(),
                 notice: panel::Notice::new(),
                 menu: menu::Menu::new(),
                 tearing,

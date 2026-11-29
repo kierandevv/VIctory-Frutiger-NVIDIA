@@ -3784,7 +3784,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, REFLECT_DEPTH, REFLECTED, REFLECTED_ALPHA, ALPHA_FALLBACK, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -3822,6 +3822,13 @@ impl State {
                 }
             }
         }
+        // The alpha layer's sky fallback: only bounded, as above (no depth).
+        if role == Role::AlphaFallback {
+            match crate::ambient::alpha() {
+                crate::ambient::Alpha::Bound(multiple) => bound = Some(multiple),
+                _ => return false,
+            }
+        }
         let Some(heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()
         else {
             return false;
@@ -3856,6 +3863,8 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Miss => MISS_LIGHT,
+            Role::Reflect | Role::ReflectAlpha | Role::Look => REFLECTED[0],
+            Role::AlphaFallback => ALPHA_FALLBACK,
         };
         // Variants of the miss program bind the rays' image and the depth at
         // other places of their tables than the one found first (run
@@ -3910,12 +3919,40 @@ impl State {
                 .filter_map(|u| entry(kind, (u.slot, u.table_offset_dwords)))
                 .find(|(desc, _)| fits(desc))
         };
+        // `VICTORY_AMBIENT_LOOK`: what the program's tables hold, at its
+        // 1st, 64th and 1024th dispatch; nothing done.
+        if role == Role::Look {
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            let nth = SEEN.fetch_add(1, Ordering::Relaxed);
+            if matches!(nth, 0 | 63 | 1023) {
+                let held: Vec<String> = t
+                    .used
+                    .iter()
+                    .filter(|u| matches!(u.kind, ResourceType::Uav | ResourceType::Srv))
+                    .map(|u| {
+                        let at = (u.slot, u.table_offset_dwords);
+                        match entry(u.kind, at) {
+                            Some((d, _)) => format!(
+                                "{:?}{:?} {}x{}x{} f{} dim{}{}",
+                                u.kind, at, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Dimension.0,
+                                if stencil_at(at) { " stencil" } else { "" }
+                            ),
+                            None => format!("{:?}{:?} {:?} -", u.kind, at, u.root),
+                        }
+                    })
+                    .collect();
+                tracing::info!(program = %p.name, nth, tables = %held.join("; "), "VICTORY_AMBIENT_LOOK: what the program's tables hold");
+            }
+            return false;
+        }
         let image = match role {
             Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
                 scan(ResourceType::Uav, &|d| {
                     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
                 })
             }),
+            Role::Reflect => REFLECTED.iter().find_map(|&at| entry(ResourceType::Uav, at)),
+            Role::ReflectAlpha => REFLECTED_ALPHA.iter().find_map(|&at| entry(ResourceType::Uav, at)),
             _ => entry(ResourceType::Uav, at),
         };
         let usual_depth = |at: (u8, u32)| {
@@ -4014,6 +4051,12 @@ impl State {
                 plain
             }),
             Role::Radiance | Role::Air => image,
+            // The bound reads the image alone.
+            Role::AlphaFallback => image.clone(),
+            Role::Reflect | Role::ReflectAlpha | Role::Look => usual_depth(REFLECT_DEPTH).or_else(|| {
+                let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                scan(ResourceType::Srv, &|d| depth_like(d) && size == Some((d.Width, d.Height)))
+            }),
         };
         // A miss program with its rays' image but no depth of the picture
         // in its tables (RTX 5080, Series S and X, 2026-11-27: variant
@@ -4088,7 +4131,7 @@ impl State {
             return false;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = if matches!(role, Role::Resolve | Role::Reflect | Role::ReflectAlpha) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         // The miss program's image is of half the picture's size, its depth
         // (32-bit) of the whole.
@@ -5526,7 +5569,14 @@ impl State {
         // the run before: the tables noted are another program's.)
         if kind == DISPATCH
             && !joined
-            && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            && let Some(
+                role @ (crate::ambient::Role::Miss
+                | crate::ambient::Role::Reflect
+                | crate::ambient::Role::ReflectAlpha
+                | crate::ambient::Role::AlphaFallback
+                | crate::ambient::Role::Look),
+            ) =
+                p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
         {
             unsettle_indirect(list);

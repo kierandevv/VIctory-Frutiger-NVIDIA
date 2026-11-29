@@ -69,17 +69,45 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// Resolves the reflections of smooth surfaces over time
+    /// (`CS_TemporalResolve2_Opaque_*`, run indirectly): their bound
+    /// ([`reflect_cap`]).
+    Reflect,
+    /// Resolves the alpha layer's reflections over time
+    /// (`CS_TemporalResolve1_Alpha_*`: glass, curtains, the bed's cover by a
+    /// window): bounded as [`Role::Reflect`]'s.
+    ReflectAlpha,
+    /// Gives the alpha layer's reflections that found nothing the sky probe's
+    /// light (`CS_DeferredFallbacksAlpha_SkyProbe`): after it, that light is
+    /// bounded as the miss program's for the alpha layer is
+    /// ([`alpha`]; glass doors and windows, Jason's house, 2026-11-29).
+    AlphaFallback,
+    /// A program named by `VICTORY_AMBIENT_LOOK=<part of its name>`: what
+    /// its tables hold is logged, nothing more (to find where a pass of the
+    /// title reads and writes).
+    Look,
 }
 
 /// The program's part in this, by its name in the container.
 pub(crate) fn role(container: &[u8]) -> Option<Role> {
     let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
+    static LOOK: OnceLock<String> = OnceLock::new();
+    let look = LOOK.get_or_init(|| std::env::var("VICTORY_AMBIENT_LOOK").unwrap_or_default());
+    if !look.is_empty() && has(look.as_bytes()) {
+        return Some(Role::Look);
+    }
     if has(b"CS_ScreenProbes_TemporalResolve") {
         Some(Role::Resolve)
     } else if has(b"CS_CacheScreenSpaceRadiance") {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if has(b"CS_TemporalResolve2_Opaque") {
+        Some(Role::Reflect)
+    } else if has(b"CS_TemporalResolve1_Alpha") {
+        Some(Role::ReflectAlpha)
+    } else if has(b"CS_DeferredFallbacksAlpha_SkyProbe") {
+        Some(Role::AlphaFallback)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
@@ -108,6 +136,63 @@ pub(crate) const AIR: (u8, u32) = (1, 32);
 /// of the picture's size).
 pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
 pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
+/// Where the reflections' resolve writes them (R9G9B9E5 as 32-bit integers,
+/// the picture's size; the same image twice, the second if the first is not
+/// read) and reads the scene's depth (ReVIctory's capture-2, list 218).
+pub(crate) const REFLECTED: [(u8, u32); 2] = [(1, 128), (1, 144)];
+pub(crate) const REFLECT_DEPTH: (u8, u32) = (0, 752);
+/// Where the alpha layer's resolve writes its reflections (as [`REFLECTED`];
+/// its depth is at [`REFLECT_DEPTH`] too): its tables, logged in Jason's
+/// house (2026-11-29).
+pub(crate) const REFLECTED_ALPHA: [(u8, u32); 2] = [(1, 136), (1, 152)];
+/// Where the alpha layer's sky fallback writes its light (R11G11B10, half
+/// the picture's size; its tables, logged with `VICTORY_AMBIENT_LOOK`).
+pub(crate) const ALPHA_FALLBACK: (u8, u32) = (1, 48);
+
+/// `VICTORY_REFLECT_CAP=<multiple>[,<from>,<to>]` (2, 0.15, 0.4 unless set;
+/// `0` or `off`: as the title has them): what each pixel of the resolved
+/// reflections keeps, as a multiple of the estimate's light along the
+/// reflected direction, except out of doors: from `from` of the picture's
+/// cells at the far plane the bound eases, from `to` it is gone. (At 0.03 and
+/// 0.15, ReVIctory's, the glass door and windows of Jason's living room made
+/// it half out of doors and the sheen stayed.) Needs the estimate
+/// (`VICTORY_AMBIENT`). Without traced rays every reflection is the sky
+/// probe's: indoors a speckled blue-white sheen on wooden floors, counters
+/// and lamp shades (Jason's house, RTX 5080, 2026-11-29), which the bounds
+/// at the miss program did not take away (the resolve brings it back).
+pub(crate) fn reflect_cap() -> Option<f32> {
+    reflect_set().map(|s| s[0])
+}
+
+fn reflect_set() -> Option<[f32; 3]> {
+    static SET: OnceLock<Option<[f32; 3]>> = OnceLock::new();
+    *SET.get_or_init(|| parse_reflect_set(&std::env::var("VICTORY_REFLECT_CAP").unwrap_or_default()))
+}
+
+#[cfg(test)]
+fn parse_reflect_cap(set: &str) -> Option<f32> {
+    parse_reflect_set(set).map(|s| s[0])
+}
+
+fn parse_reflect_set(set: &str) -> Option<[f32; 3]> {
+    let mut out = [2.0, 0.15, 0.4];
+    let set = set.trim();
+    if matches!(set, "0" | "off") {
+        return None;
+    }
+    for (to, v) in out.iter_mut().zip(set.split(',')) {
+        if let Ok(v) = v.trim().parse::<f32>()
+            && v.is_finite()
+            && v > 0.0
+        {
+            *to = v;
+        }
+    }
+    if out[2] <= out[1] {
+        out[2] = out[1] + 0.01;
+    }
+    Some(out)
+}
 /// The miss program's first root constant: which surfaces its rays are of.
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
@@ -552,7 +637,7 @@ void bound_sky(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#if defined(RAISE) || defined(CAP)
+#if defined(RAISE) || defined(CAP) || defined(MIRROR)
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
@@ -718,6 +803,74 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
 }
 #endif
+#ifdef MIRROR
+// The reflections the title resolved (`CS_TemporalResolve2_Opaque`): with
+// no traced rays every ray it sends finds nothing and takes the sky probe,
+// and indoors smooth floors, counters and lamp shades show a speckled
+// blue-white sky. What a pixel reflects is kept to `most` times the light
+// the points around send along the reflected direction (as `reflect_light`
+// takes it), and what is taken away goes towards that light's colour. Sky
+// pixels are left, and so is the whole picture where the sky is a fair part
+// of it (out of doors the probe is what is seen there, more or less).
+// After ReVIctory's reflection stand-in (ReTerryDavis/ReVIctory f7126d95).
+groupshared uint sky_cells;
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void mirror(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (gi == 0) sky_cells = 0;
+    GroupMemoryBarrierWithGroupSync();
+    uint mine = 0;
+    for (uint i = gi; i < CELLS; i += 64) mine += cells[CELLS + 1 + i].z >= 999.0 ? 1u : 0u;
+    InterlockedAdd(sky_cells, mine);
+    GroupMemoryBarrierWithGroupSync();
+    // (`strength` and `radius`: from and to what share of sky cells the
+    // picture counts as out of doors, `VICTORY_REFLECT_CAP`.)
+    float open = smoothstep(strength, radius, float(sky_cells) / float(CELLS));
+    float2 size = float2(width, height);
+    if (open >= 1.0 || at.x >= width || at.y >= height) return;
+    int2 p = int2(at.xy);
+    float3 was = unpack(light[p]);
+    float has = dot(was, LUMA);
+    if (!(has > 0.0)) return;
+    float3 c = seen(p, size);
+    if (c.z >= 999.0) return;
+    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
+    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+    if (dot(n, c) > 0.0) n = -n;
+    float3 v = normalize(c);
+    float3 ray = v - 2.0 * dot(v, n) * n;
+    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5;
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    float4 sr = 0, sg = 0, sb = 0;
+    float sum = 0;
+    for (int k = 0; k < 4; k++) {
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+        float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+        float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+        uint at0 = (q.y * PX + q.x) * 3;
+        sr += wgt * points[at0];
+        sg += wgt * points[at0 + 1];
+        sb += wgt * points[at0 + 2];
+        sum += wgt;
+    }
+    float3 all = float3(sr.w, sg.w, sb.w) / sum;
+    float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
+    found = clamp(found, 0.1 * all, 3.0 * all);
+    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    float top = most * dot(found, LUMA);
+    top = lerp(top, max(top, has), open);
+    if (has <= top) return;
+    float kept = top / has;
+    float3 toned = found * (top / max(dot(found, LUMA), 1e-6));
+    light[p] = pack(lerp(toned, was * kept, kept));
+}
+#endif
 "#;
 
 /// Bytes of the cells' buffer and of the points'.
@@ -736,6 +889,7 @@ struct Pass {
     reflect: ID3D12PipelineState,
     bound: ID3D12PipelineState,
     cap: ID3D12PipelineState,
+    mirror: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -770,6 +924,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let bound = pipeline("BOUND", s!("bound_sky"))?;
     let cap = pipeline("CAP", s!("cap_light"))?;
+    let mirror = pipeline("MIRROR", s!("mirror"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -782,6 +937,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         reflect,
         bound,
         cap,
+        mirror,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -935,12 +1091,22 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views, bound: Option<f3
         (Role::Miss, _, Some(_)) if bound.is_some() => (bound.unwrap_or(ALPHA_BOUND), 0.0),
         (Role::Miss, _, Some(s)) => (s.share, s.sky),
         (Role::Miss, _, None) => return false,
+        (Role::Reflect, Set::Estimate(level), _) if reflect_cap().is_some() => (level, 0.0),
+        (Role::Reflect, _, _) => return false,
+        (Role::ReflectAlpha, Set::Estimate(level), _) if reflect_cap().is_some() => (level, 0.0),
+        (Role::ReflectAlpha, _, _) => return false,
+        (Role::Look, _, _) => return false,
+        (Role::AlphaFallback, _, Some(_)) => match alpha() {
+            Alpha::Bound(multiple) => (multiple, 0.0),
+            _ => return false,
+        },
+        (Role::AlphaFallback, _, None) => return false,
         (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
         (_, Set::Off, _) => return false,
         (_, Set::Estimate(level), _) => (level, 0.0f32),
         (_, Set::Constant(level), _) => (0.0, level),
     };
-    let estimate = role == Role::Miss || constant == 0.0;
+    let estimate = matches!(role, Role::Miss | Role::Reflect | Role::ReflectAlpha | Role::AlphaFallback) || constant == 0.0;
     if role != Role::Radiance && estimate && !KEPT.load(Ordering::Relaxed) {
         if role == Role::Miss {
             note_miss(MissNote::NotReady);
@@ -961,6 +1127,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views, bound: Option<f3
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let [strength, radius] = shade();
+    let [strength, radius] = match (role, reflect_set()) {
+        (Role::Reflect | Role::ReflectAlpha, Some([_, from, to])) => [from, to],
+        _ => [strength, radius],
+    };
     let floats = [level, constant, strength, radius, 0.1, 0.45];
     let mut words = [0u32; 14];
     for (to, v) in words.iter_mut().zip(floats) {
@@ -969,7 +1139,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views, bound: Option<f3
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = if matches!(role, Role::Reflect | Role::ReflectAlpha) { reflect_cap().unwrap_or(2.0) } else { 4.0 }.to_bits();
     words[10] = air().to_bits();
     words[13] = least().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
@@ -1012,6 +1182,23 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views, bound: Option<f3
             // them.
             Role::Miss if bound.is_some() => {
                 run(&pass.bound, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+            }
+            // The points are the miss program's of this frame (made after it,
+            // above), the cells' places too.
+            Role::Look => {}
+            // As the alpha layer's bound after the miss program: the cells'
+            // means alone.
+            Role::AlphaFallback => {
+                run(&pass.bound, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::info!(size = ?views.size, level, "the alpha layer's sky fallback bounded by the light around (VICTORY_AMBIENT_SPECULAR_ALPHA)"));
+            }
+            Role::Reflect | Role::ReflectAlpha => {
+                run(&pass.mirror, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(size = ?views.size, set = ?reflect_set(), "reflections capped after the title's resolve (VICTORY_REFLECT_CAP: multiple, out of doors from, to)");
+                });
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
@@ -1088,6 +1275,44 @@ pub(crate) fn cap_second(list: &HostList, views: &Views, multiple: f32) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every pass of the stand-in compiles (a pass that does not turns the
+    /// whole stand-in off at its first use).
+    #[test]
+    fn passes_compile() {
+        for (part, entry) in [
+            ("KEEP", s!("keep")),
+            ("KEEP", s!("mean")),
+            ("PLACE", s!("place")),
+            ("GATHER", s!("gather")),
+            ("RAISE", s!("raise")),
+            ("AIR", s!("clear_air")),
+            ("REFLECT", s!("reflect_light")),
+            ("BOUND", s!("bound_sky")),
+            ("CAP", s!("cap_light")),
+            ("MIRROR", s!("mirror")),
+        ] {
+            crate::host::compile(&format!("#define {part}
+{SOURCE}"), entry, s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("{part}: {e}"));
+        }
+    }
+
+    #[test]
+    fn reflect_cap_setting() {
+        assert_eq!(parse_reflect_cap(""), Some(2.0));
+        assert_eq!(parse_reflect_cap("3"), Some(3.0));
+        assert_eq!(parse_reflect_cap("0"), None);
+        assert_eq!(parse_reflect_cap("off"), None);
+        assert_eq!(parse_reflect_cap("x"), Some(2.0));
+        assert_eq!(parse_reflect_set("1.5,0.2,0.5"), Some([1.5, 0.2, 0.5]));
+        assert_eq!(parse_reflect_set("1,0.5,0.2"), Some([1.0, 0.5, 0.51]));
+    }
+
+    #[test]
+    fn the_reflections_resolve_is_known() {
+        assert_eq!(role(b"..CS_TemporalResolve2_Opaque_FrameStatistics_1234abcd.."), Some(Role::Reflect));
+    }
 
     #[test]
     fn second_light_setting() {

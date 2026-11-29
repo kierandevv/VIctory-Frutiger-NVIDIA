@@ -933,7 +933,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             if let Some(reflex) = functions.reflex_set_options {
                 let options = abi::ReflexOptions {
                     base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
-                    mode: abi::REFLEX_LOW_LATENCY,
+                    mode: reflex_mode(),
                     frame_limit_us: 0,
                     use_markers_to_optimize: false,
                     virtual_key: 0,
@@ -941,7 +941,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
                 };
                 // SAFETY: filled options.
                 let code = unsafe { reflex(&options) };
-                tracing::info!(code, result = abi::result_name(code), "Streamline: Reflex low latency on (needed by frame generation)");
+                tracing::info!(code, result = abi::result_name(code), mode = options.mode, "Streamline: Reflex mode set (VICTORY_REFLEX_MODE; frame generation needs it on)");
             }
             queue = proxied_queue(sl, device);
         }
@@ -1071,6 +1071,19 @@ pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
     // SAFETY: the proxy's one reference, now ours; it implements the swap
     // chain interfaces up to IDXGISwapChain4 and holds the swap chain.
     unsafe { IDXGISwapChain3::from_raw(raw) }
+}
+
+/// Reflex's mode with frame generation (`VICTORY_REFLEX_MODE`: 0 off, 1 low
+/// latency, the default, 2 low latency with boost). In low latency mode the
+/// present waits to keep the CPU from running ahead of the card; here the
+/// present is on the thread that limits the frame (the submitting thread),
+/// so that wait is time no submission is prepared in.
+fn reflex_mode() -> u32 {
+    match std::env::var("VICTORY_REFLEX_MODE").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+        Some(0) => abi::REFLEX_OFF,
+        Some(2) => abi::REFLEX_LOW_LATENCY_WITH_BOOST,
+        _ => abi::REFLEX_LOW_LATENCY,
+    }
 }
 
 fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
@@ -1681,7 +1694,7 @@ pub(crate) struct Presenting {
 /// generation, the frame's latency markers, constants and tags, and whether
 /// frame generation runs on it (it does when an upscaling was submitted
 /// since the last present).
-pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presenting> {
+pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, list: Option<*mut std::ffi::c_void>) -> Option<Presenting> {
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return None;
     }
@@ -1734,6 +1747,13 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         if code != 0 {
             once!(warn, "frame generation: slSetConstants: {} ({code})", abi::result_name(code));
         }
+        // Given a list (the present's own, open): copied by Streamline into
+        // it now, so that what is sent after cannot change what frame
+        // generation reads (`host::handed`). Else valid until the present.
+        let (lifecycle, list) = match list {
+            Some(list) => (abi::ONLY_VALID_NOW, list),
+            None => (abi::VALID_UNTIL_PRESENT, std::ptr::null_mut()),
+        };
         let mut resources = vec![
             (depth.tagged(), abi::BUFFER_DEPTH, camera.render),
             (motion.tagged(), abi::BUFFER_MOTION_VECTORS, camera.motion_size()),
@@ -1756,11 +1776,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         }
         let tags: Vec<abi::ResourceTag> = resources
             .iter_mut()
-            .map(|(r, kind, size)| abi::ResourceTag::new(r, *kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(*size)))
+            .map(|(r, kind, size)| abi::ResourceTag::new(r, *kind, lifecycle, abi::Extent::sized(*size)))
             .collect();
         // SAFETY: tags of live textures in the states they are in at the
         // present (the line of submissions sends the present after them).
-        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, list) };
         if code != 0 {
             once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
         }
@@ -1807,7 +1827,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         }
     }
     let wanted = framegen_wanted();
-    let on = on && wanted != 0;
+    // (A restart, `stuck_check`: off for this present, on again at the next.)
+    let on = on && wanted != 0 && !(calls.framegen_on && RESTART.swap(false, Relaxed)) && in_front_steady();
     let times = if on { wanted } else { 0 };
     if on != calls.framegen_on || times != calls.framegen_times {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
@@ -1998,6 +2019,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+            stuck_check(state.num_frames_actually_presented, calls.framegen_times);
             let before = FG_STATUS.swap(state.status, Relaxed);
             if state.status != before {
                 tracing::warn!(
@@ -2008,6 +2030,71 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         }
     }
     spent(T_AFTER, began);
+}
+
+/// Presents in a row with frame generation on that showed no frame of it.
+static UNGENERATED: AtomicU32 = AtomicU32::new(0);
+/// Frame generation is to be switched off for one present and on again.
+static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Restarts made this run.
+static RESTARTS: AtomicU32 = AtomicU32::new(0);
+
+/// Frame generation can stay on for a whole run without generating a frame
+/// (1 shown a present, status 0, no error; 3 of 12 runs one night): it is
+/// switched off for one present and on again after this many such presents,
+/// up to [`MOST_RESTARTS`] times a run (`VICTORY_FRAMEGEN_RESTART=0`: not).
+const UNGENERATED_MOST: u32 = 120;
+const MOST_RESTARTS: u32 = 3;
+
+/// Whether frame generation runs as to the window in front: with another
+/// program's window in front DLSS Frame Generation generates nothing, yet its
+/// pacing stays (run fgr-4: 14 fps against 26, 1 frame shown a present, the
+/// present call 36 ms). Then it is off, and on again when one of ours is in
+/// front, each after [`FRONT_STEADY`] presents in a row the same
+/// (`VICTORY_FRAMEGEN_FRONT_ONLY=0`: on whatever is in front).
+const FRONT_STEADY: u32 = 30;
+
+fn in_front_steady() -> bool {
+    static STATE: AtomicU32 = AtomicU32::new(1); // 1: in front.
+    static SAME: AtomicU32 = AtomicU32::new(0);
+    if !crate::toggled!("VICTORY_FRAMEGEN_FRONT_ONLY") {
+        return true;
+    }
+    let now = u32::from(ours_in_front());
+    if now == STATE.load(Relaxed) {
+        SAME.store(0, Relaxed);
+    } else if SAME.fetch_add(1, Relaxed) + 1 >= FRONT_STEADY {
+        SAME.store(0, Relaxed);
+        STATE.store(now, Relaxed);
+        tracing::info!(
+            in_front = now == 1,
+            "DLSS Frame Generation: {} (VICTORY_FRAMEGEN_FRONT_ONLY)",
+            if now == 1 { "one of our windows is in front again: on as asked" } else { "another program's window is in front: off until ours is" }
+        );
+    }
+    STATE.load(Relaxed) == 1
+}
+
+fn stuck_check(shown: u32, asked: u32) {
+    // (Not in front: it generates nothing, and a restart would not help.)
+    if asked < 2 || shown > 1 || !ours_in_front() {
+        UNGENERATED.store(0, Relaxed);
+        return;
+    }
+    if UNGENERATED.fetch_add(1, Relaxed) + 1 < UNGENERATED_MOST || !crate::toggled!("VICTORY_FRAMEGEN_RESTART") {
+        return;
+    }
+    UNGENERATED.store(0, Relaxed);
+    let made = RESTARTS.fetch_add(1, Relaxed);
+    if made >= MOST_RESTARTS {
+        return;
+    }
+    tracing::warn!(
+        presents = UNGENERATED_MOST,
+        restart = made + 1,
+        "DLSS Frame Generation is on but generated no frame in a row of presents: switched off and on again"
+    );
+    RESTART.store(true, Relaxed);
 }
 
 /// Our swap chain's buffers are about to be made again: frame generation is
@@ -2280,6 +2367,15 @@ fn texture(
     made.ok_or_else(windows::core::Error::empty)
 }
 
+/// Whether the window in front is one of ours.
+fn ours_in_front() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut process = 0;
+    // SAFETY: plain queries; room for the answer.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    process == std::process::id()
+}
+
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
     if let Some((on, off, failed, hudless)) = fsr::line_counts() {
@@ -2301,9 +2397,11 @@ pub(crate) fn line(frames: f64) {
     }
     if plan.framegen {
         tracing::info!(
-            "DLSS Frame Generation: {on} presents with it on, {off} off, {shown} frames shown by it (status {:#x}){}",
+            "DLSS Frame Generation: {on} presents with it on, {off} off, {shown} frames shown by it (status {:#x}){}{}",
             FG_STATUS.load(Relaxed),
-            if FG_READY.load(Relaxed) && SWAP_CHAIN_PROXIED.load(Relaxed) { "" } else { "; not running (see above)" }
+            if FG_READY.load(Relaxed) && SWAP_CHAIN_PROXIED.load(Relaxed) { "" } else { "; not running (see above)" },
+            // (Frame generation may stop generating while another program's window is in front.)
+            if ours_in_front() { "" } else { "; another program's window is in front" }
         );
         // Where the time of a frame goes in Streamline's calls.
         let t: Vec<u64> = TIMES.iter().map(|t| t.swap(0, Relaxed)).collect();
