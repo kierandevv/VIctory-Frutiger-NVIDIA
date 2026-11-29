@@ -142,8 +142,9 @@ you have.
 
 ## Credits
 
-A tree of other people's work with a little on top; the history is kept, so
-every commit names its author.
+A tree of other people's work with a little on top. This repository starts
+from VIctory-NVIDIA at 8fc22547 in one commit; the history before it, with
+every author, is in VIctory-NVIDIA.
 
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
   contributors: the loader, the runtime services, the Direct3D 12 back end and
