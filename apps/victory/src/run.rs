@@ -329,6 +329,13 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        // Passes of the title's frame left out or made lighter (each off
+        // unless asked for: VICTORY_SKIP_PUDDLE_DETECT and the others).
+        #[cfg(windows)]
+        // SAFETY: as above.
+        unsafe {
+            victory_loader::title_passes::apply_asked(image.base(), size)
+        };
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
@@ -370,6 +377,10 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // The sampling profiler (`VICTORY_PROFILE`) in a build without the
+    // diagnostics: no frame phases there.
+    #[cfg(all(windows, not(feature = "diagnostics")))]
+    victory_loader::profile_on_schedule(|| 0);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

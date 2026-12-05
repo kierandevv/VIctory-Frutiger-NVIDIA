@@ -87,6 +87,9 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
         if round >= choose_at {
             choose_at = round + CHOOSE;
             choose(&mut threads, &mut chosen);
+            // (Before any thread is suspended: the snapshot takes the
+            // loader's lock.)
+            crate::crash::note_modules();
         }
         let phase = phase();
         *phases.entry(phase).or_default() += 1;

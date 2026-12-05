@@ -423,10 +423,25 @@ fn title_priority(asked: i32) -> i32 {
     const IDLE: i32 = -15;
     const LOWEST: i32 = -2;
     const BELOW_NORMAL: i32 = -1;
-    match asked {
+    let asked = match asked {
         IDLE..=LOWEST => BELOW_NORMAL,
         other => other,
-    }
+    };
+    asked.min(most_priority())
+}
+
+/// The highest priority a title thread gets (`VICTORY_TITLE_PRIORITY_MOST=<n>`, -2 to 15; unset:
+/// as asked). The title starts workers at time-critical (15) on a mask of its own; on the host
+/// they run before this layer's threads, the one that submits the title's work among them, which
+/// is what holds the frame (JBD's notes, REF-A12-PRIO15). `1`: above normal at most.
+fn most_priority() -> i32 {
+    static MOST: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_TITLE_PRIORITY_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map_or(i32::MAX, |m| m.clamp(-2, 15))
+    })
 }
 
 /// [`title_priority`].

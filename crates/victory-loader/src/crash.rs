@@ -650,6 +650,52 @@ fn unwind(context: CONTEXT) -> Vec<u64> {
     frames
 }
 
+/// The modules' address ranges `[base, end)`, noted by the sampling
+/// profiler before it suspends a thread ([`note_modules`]). With them noted,
+/// [`unwind_into`] stops at an address in none of them: looking up a
+/// function entry for an address in code made at run time (stubs, the
+/// title's patched code) went through a dynamic function table and read
+/// 0x21 (a crash of the release build's profiler, 2026-11-30). Empty (the
+/// crash handler's own unwinding): nothing is checked.
+static MODULES: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// Notes the process's modules for [`unwind_into`]. Not with a thread
+/// suspended: the snapshot takes the loader's lock.
+pub(crate) fn note_modules() {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
+    };
+    let mut all = Vec::new();
+    // SAFETY: a snapshot of this process's modules, walked and closed.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
+        if snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE || snap.is_null() {
+            return;
+        }
+        let mut entry: MODULEENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<MODULEENTRY32W>() as u32;
+        let mut more = Module32FirstW(snap, &mut entry) != 0;
+        while more {
+            let base = entry.modBaseAddr as usize;
+            all.push((base, base + entry.modBaseSize as usize));
+            more = Module32NextW(snap, &mut entry) != 0;
+        }
+        windows_sys::Win32::Foundation::CloseHandle(snap);
+    }
+    all.sort_unstable();
+    *MODULES.write().unwrap_or_else(|e| e.into_inner()) = all;
+}
+
+/// Whether `rip` may be unwound from: inside a noted module, or none noted.
+fn known_code(rip: u64) -> bool {
+    let modules = MODULES.read().unwrap_or_else(|e| e.into_inner());
+    if modules.is_empty() {
+        return true;
+    }
+    let at = modules.partition_point(|&(base, _)| base <= rip as usize);
+    at > 0 && (rip as usize) < modules[at - 1].1
+}
+
 /// A `CONTEXT` at the 16-byte alignment the unwind and capture functions need.
 #[repr(C, align(16))]
 pub(crate) struct Aligned16(pub(crate) CONTEXT);
@@ -668,6 +714,10 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
         // Stop where reading the stack would fault inside this handler.
         let rsp = context.Rsp as usize;
         if rsp < low || rsp + 8 > high {
+            break;
+        }
+        // Code in no module: no function entry to trust ([`MODULES`]).
+        if !known_code(context.Rip) {
             break;
         }
         let mut image = 0;

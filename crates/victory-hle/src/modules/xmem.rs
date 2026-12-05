@@ -988,6 +988,8 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     let Some(runs) = runs(pages, offset, data.len()) else {
         return false;
     };
+    // Pages a write-watched region shows: its memory gets the bytes too.
+    ww_written(pages, offset, data);
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
         let k = (n * PAGE - within).min(data.len() - done);
@@ -1040,6 +1042,11 @@ impl PageWindow {
 /// unknown, or a host failure), which `write_physical` then handles or
 /// reports.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
+    // (Pages a write-watched region shows: `write_physical`, which puts the
+    // bytes there too.)
+    if ww_any_pages(pages) {
+        return None;
+    }
     let runs = runs(pages, offset, len)?;
     let [(slice, n)] = runs.as_slice() else {
         return None;
@@ -1400,6 +1407,9 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
+    if ww_place(&mut physical, base, &slices) {
+        return address;
+    }
     let mut i = 0;
     while i < n {
         let Some(first) = slices[i].clone() else {
@@ -2054,6 +2064,9 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
 
 /// [`map`]; `quiet`: a failure is not said (the caller tries another way).
 fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet: bool) -> bool {
+    for r in ww_pages(&slice.section, slice.index, len / PAGE) {
+        ww_demote(physical, r);
+    }
     let own = physical.holes.remove(&base) == Some(len) && lean();
     if !show_as(base, len, &slice, own, quiet) {
         return false;
@@ -2200,6 +2213,10 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     // starting inside would run backwards (which `BTreeMap` panics on).
     if len == 0 {
         return;
+    }
+    // A write-watched region there is a view again first ([`ww_on`]).
+    for r in ww_at(base, len) {
+        ww_demote(physical, r);
     }
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
@@ -2597,10 +2614,236 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
 
 /// [`map`], or [`map_lazy`] for `lazy`.
 fn place(physical: &mut Physical, base: usize, len: usize, slice: Slice, lazy: Option<Soft>) -> bool {
+    // Pages a write-watched region shows, to be shown here too: the region
+    // is a view again first ([`ww_on`]).
+    for r in ww_pages(&slice.section, slice.index, len / PAGE) {
+        ww_demote(physical, r);
+    }
     match lazy {
         Some(who) => map_lazy(physical, base, len, slice, Some(who)),
         None => map(physical, base, len, slice),
     }
+}
+
+/// The title's 32-bit graphics heap as write-watched memory of the process's
+/// own instead of views of its pages (`VICTORY_HEAP_WRITE_WATCH=1`; off by
+/// default).
+///
+/// What the GPU side's copies of view memory cost: a view cannot be
+/// write-watched, so which of it the title wrote is found by guards (blocks
+/// made read-only, a fault at the first write, made read-only again at the
+/// next refresh). The title writes its 174 MB heap of constants all frame
+/// long, 61 of its MiBs (`VICTORY_COPY_CENSUS`, 2026-11-30): hundreds of
+/// guards and faults a frame, each change of protection under the guards'
+/// lock, and the refreshing threads (the submitting one and six helpers)
+/// stood waiting for that lock 9.4% of their time each (the release build's
+/// profile, 2026-11-30). Memory of the process's own with `MEM_WRITE_WATCH`
+/// is told by the kernel's dirty bits, with no fault and no lock.
+///
+/// What is done: a mapping of one run of consecutive pages of one section
+/// into a 32-bit graphics reservation ([`LOW_RESERVATIONS`]) puts
+/// write-watched memory in the placeholder there instead of a view, with
+/// the pages' bytes if any were written before. The pages themselves are
+/// not what the title sees there any more, so wherever they would be seen
+/// otherwise the region goes back to being a view first ([`ww_demote`]: its
+/// bytes put back into the pages, the memory back to a placeholder, a view
+/// mapped): when any of it is unmapped or mapped again ([`unmap`]), when its
+/// pages are to be shown at another address ([`place`], [`map_as`]), and
+/// DirectStorage writes into its pages reach its memory too
+/// ([`write_physical`]; [`page_window`] gives none for them). The game maps
+/// the heap once and never moves it (`victory_gpu`'s port notes).
+fn ww_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_HEAP_WRITE_WATCH").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// A region of [`ww_on`]: its address, bytes, and the first of its pages.
+struct WwRegion {
+    base: usize,
+    len: usize,
+    slice: Slice,
+}
+
+static WW: Mutex<Vec<WwRegion>> = Mutex::new(Vec::new());
+/// Whether any region is there now (no lock to find out there is none).
+static WW_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`ww_on`] for a mapping of `slices` at `base`, in place of views: whether
+/// it was done.
+fn ww_place(physical: &mut Physical, base: usize, slices: &[Option<Slice>]) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc2,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if !ww_on() || slices.is_empty() {
+        return false;
+    }
+    let n = slices.len();
+    let len = n * PAGE;
+    let low = LOW_RESERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(at, size)| at <= base && base + len <= at + size);
+    let Some(Some(first)) = slices.first().cloned() else {
+        return false;
+    };
+    let one_run = slices.iter().enumerate().all(|(k, s)| {
+        s.as_ref().is_some_and(|s| Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k)
+    });
+    if !low || !one_run || !ww_pages(&first.section, first.index, n).is_empty() {
+        return false;
+    }
+    physical.holes.remove(&base);
+    split(base, len);
+    // SAFETY: a placeholder of the title's address space, made exactly this
+    // range just above; the memory is the process's own from here on.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            base as *const c_void,
+            len,
+            MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if at as usize != base {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                at = format_args!("{base:#x}"),
+                bytes = len,
+                "VICTORY_HEAP_WRITE_WATCH: the host would not put write-watched memory there; views as before"
+            );
+        });
+        return false;
+    }
+    // The pages' bytes, where any were written (fresh pages read as zeros).
+    let written = (first.index..first.index + n)
+        .any(|p| first.section.committed[p / 64].load(Ordering::Acquire) >> (p % 64) & 1 != 0);
+    if written {
+        if let Some(from) = first.section.window(first.index, n) {
+            // SAFETY: `n` committed pages of the section's view, and the
+            // memory just made.
+            unsafe { std::ptr::copy_nonoverlapping(from as *const u8, base as *mut u8, len) };
+        } else if let Some(mut view) = View::map(&first, n) {
+            // SAFETY: as above.
+            unsafe { std::ptr::copy_nonoverlapping(view.bytes().as_ptr(), base as *mut u8, len) };
+        }
+    }
+    victory_gpu::write_watched(base, len, true);
+    WW.lock().unwrap_or_else(|e| e.into_inner()).push(WwRegion { base, len, slice: first });
+    WW_ANY.store(true, Ordering::Release);
+    victory_gpu::title_memory_allocated(base, len);
+    victory_gpu::title_memory_remapped(base, len);
+    tracing::info!(
+        at = format_args!("{base:#x}"),
+        bytes = len,
+        with_bytes = written,
+        "VICTORY_HEAP_WRITE_WATCH: the title's graphics heap here is write-watched memory, not a view"
+    );
+    true
+}
+
+/// The regions that show any of pages `index..index + n` of `section`,
+/// taken out of [`WW`].
+fn ww_pages(section: &Arc<Section>, index: usize, n: usize) -> Vec<WwRegion> {
+    if !WW_ANY.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut ww = WW.lock().unwrap_or_else(|e| e.into_inner());
+    let (taken, kept): (Vec<WwRegion>, Vec<WwRegion>) = std::mem::take(&mut *ww).into_iter().partition(|r| {
+        Arc::ptr_eq(&r.slice.section, section) && r.slice.index < index + n && index < r.slice.index + r.len / PAGE
+    });
+    *ww = kept;
+    WW_ANY.store(!ww.is_empty(), Ordering::Release);
+    taken
+}
+
+/// The regions that hold any of `[base, base + len)`, taken out of [`WW`].
+fn ww_at(base: usize, len: usize) -> Vec<WwRegion> {
+    if !WW_ANY.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut ww = WW.lock().unwrap_or_else(|e| e.into_inner());
+    let (taken, kept): (Vec<WwRegion>, Vec<WwRegion>) =
+        std::mem::take(&mut *ww).into_iter().partition(|r| r.base < base + len && base < r.base + r.len);
+    *ww = kept;
+    WW_ANY.store(!ww.is_empty(), Ordering::Release);
+    taken
+}
+
+/// A region of [`ww_on`] made a view again: its bytes into its pages, the
+/// memory back to a placeholder, and a view of the pages mapped there.
+fn ww_demote(physical: &mut Physical, r: WwRegion) {
+    use windows_sys::Win32::System::Memory::{MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, VirtualFree};
+    let n = r.len / PAGE;
+    if let Some(to) = r.slice.section.window(r.slice.index, n) {
+        // SAFETY: the region's memory and `n` committed pages of the
+        // section's view.
+        unsafe { std::ptr::copy_nonoverlapping(r.base as *const u8, to as *mut u8, r.len) };
+    } else if let Some(mut view) = View::map(&r.slice, n) {
+        // SAFETY: as above.
+        unsafe { std::ptr::copy_nonoverlapping(r.base as *const u8, view.bytes().as_mut_ptr(), r.len) };
+    }
+    victory_gpu::title_memory_unmapping(r.base, r.len);
+    victory_gpu::write_watched(r.base, r.len, false);
+    // SAFETY: the whole of our allocation there, made a placeholder again.
+    let freed = unsafe { VirtualFree(r.base as *mut c_void, r.len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } != 0;
+    tracing::info!(
+        at = format_args!("{:#x}", r.base),
+        bytes = r.len,
+        freed,
+        "VICTORY_HEAP_WRITE_WATCH: a write-watched region made a view again (unmapped, mapped again, or its pages shown elsewhere)"
+    );
+    if freed {
+        map(physical, r.base, r.len, r.slice);
+    }
+}
+
+/// [`write_physical`] for pages a region of [`ww_on`] shows: the same bytes
+/// into the region's memory.
+fn ww_written(pages: &[usize], offset: usize, data: &[u8]) {
+    if !WW_ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let table = page_table();
+    let ww = WW.lock().unwrap_or_else(|e| e.into_inner());
+    let mut done = 0usize;
+    let mut at = offset;
+    while done < data.len() {
+        let (page, within) = (at / PAGE, at % PAGE);
+        let k = (PAGE - within).min(data.len() - done);
+        if let Some(slice) = pages.get(page).and_then(|p| table.pages.get(p))
+            && let Some(r) = ww.iter().find(|r| {
+                Arc::ptr_eq(&r.slice.section, &slice.section)
+                    && r.slice.index <= slice.index
+                    && slice.index < r.slice.index + r.len / PAGE
+            })
+        {
+            let to = r.base + (slice.index - r.slice.index) * PAGE + within;
+            // SAFETY: inside the region's memory, which is ours.
+            unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), to as *mut u8, k) };
+        }
+        done += k;
+        at += k;
+    }
+}
+
+/// Whether any of `pages` is shown by a region of [`ww_on`].
+fn ww_any_pages(pages: &[usize]) -> bool {
+    if !WW_ANY.load(Ordering::Acquire) {
+        return false;
+    }
+    let table = page_table();
+    let ww = WW.lock().unwrap_or_else(|e| e.into_inner());
+    pages.iter().filter_map(|p| table.pages.get(p)).any(|s| {
+        ww.iter().any(|r| {
+            Arc::ptr_eq(&r.slice.section, &s.section) && r.slice.index <= s.index && s.index < r.slice.index + r.len / PAGE
+        })
+    })
 }
 
 /// For the GPU side (`victory_gpu::SoftViews::read`): if a view in our

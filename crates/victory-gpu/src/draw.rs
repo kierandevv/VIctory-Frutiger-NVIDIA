@@ -3769,7 +3769,7 @@ impl State {
             }
         }
         // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
+        crate::host::gputime::around(&list.list, || p.name.to_string(), || unsafe { list.list.Dispatch(x, y, z) });
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -4487,7 +4487,9 @@ impl State {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
                     // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    crate::host::gputime::around(&list.list, || crate::pipeline::host_pipeline(self.pipeline as This).map_or_else(String::new, |p| p.name.to_string()), || unsafe {
+                        l6.DispatchMesh(x.min(65_535), 1, 1)
+                    });
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -4976,10 +4978,9 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            crate::host::gputime::around(&list.list, || crate::pipeline::host_pipeline(self.pipeline as This).map_or_else(String::new, |p| p.name.to_string()), || unsafe {
+                list.list.DrawInstanced(count, instances, from, first_instance)
+            });
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -5162,10 +5163,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            crate::host::gputime::around(&list.list, || crate::pipeline::host_pipeline(self.pipeline as This).map_or_else(String::new, |p| p.name.to_string()), || unsafe {
+                list.list.DrawIndexedInstanced(indices, instances, first, base, first_instance)
+            });
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5536,7 +5536,7 @@ impl State {
                 }
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
-                unsafe {
+                crate::host::gputime::around(&list.list, || crate::pipeline::host_pipeline(self.pipeline as This).map_or_else(String::new, |p| p.name.to_string()), || unsafe {
                     list.list.ExecuteIndirect(
                         &signature,
                         max,
@@ -5545,7 +5545,7 @@ impl State {
                         counter.as_ref().map(|(s, _)| &s.buffer),
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
-                };
+                });
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }

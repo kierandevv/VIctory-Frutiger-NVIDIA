@@ -4214,6 +4214,8 @@ pub(crate) mod indirects;
 mod font;
 mod fpscard;
 mod handed;
+mod pix;
+pub(crate) mod gputime;
 mod menu;
 mod panel;
 mod place;
@@ -4930,7 +4932,10 @@ impl Host {
                     }
                     list.Close()?;
                     handed::before_send();
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    match gputime::pair("ours: sends to copies in the card's memory, and their hashes") {
+                        Some((before, after)) => self.queue.ExecuteCommandLists(&[Some(before), Some(list.cast()?), Some(after)]),
+                        None => self.queue.ExecuteCommandLists(&[Some(list.cast()?)]),
+                    }
                     Ok(())
                 })()
             };
@@ -5175,6 +5180,21 @@ impl Host {
                     })
                     .collect();
                 let fetched = flagged_pieces(&flags);
+                // What the compares found changed, learned
+                // (`crate::shadow::narrow`).
+                if crate::shadow::narrow::on() {
+                    for r in plan.ranges.iter().filter(|r| !r.picked && r.compared) {
+                        crate::shadow::narrow::compared(&r.shadow, r.declared.0, r.declared.1);
+                        for p in 0..r.span.pieces {
+                            if differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)) {
+                                let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                                if lo < hi {
+                                    crate::shadow::narrow::learn(&r.shadow, lo, hi);
+                                }
+                            }
+                        }
+                    }
+                }
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
@@ -6150,6 +6170,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
+        // What each of `lists` is (`gputime`, `VICTORY_GPU_PROFILE=lists`).
+        let mut kinds: Vec<&'static str> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         let mut batch = Batch::reused();
@@ -6208,8 +6230,14 @@ impl Host {
             let uploads = list.prelude_uploads(&mut batch);
             if let Some(prelude) = list.prelude(&uploads) {
                 lists.push(Some(prelude));
+                kinds.push("ours: a list's prelude (texture states, twin copies)");
             }
             lists.push(list.list.cast().ok());
+            kinds.push(if own.as_ref().is_some_and(|own| std::ptr::eq(own.list(), *list)) {
+                "ours: steps done on the card (card steps)"
+            } else {
+                "the title's list"
+            });
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -6257,6 +6285,7 @@ impl Host {
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
+            kinds.push("ours: compare of copies in the card's memory");
         }
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
@@ -6291,12 +6320,23 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            // Fills on learned pages, done when the card gets here
+            // ([`card_steps::put_off`], after upstream ed5e392f).
+            if let Some(fills) = own.as_ref().map(|own| own.put_off()).filter(|fills| !fills.is_empty())
+                && let Some((fence, value)) = card_steps::put_off::send(&self.device, &self.fence, *submitted - 1, fills)
+            {
+                // SAFETY: a live fence its thread always signals.
+                let _ = unsafe { self.queue.Wait(&fence, value) };
+            }
             handed::before_send();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
+                    match kinds.get(from..to).and_then(|k| gputime::interleaved(&lists[from..to], k)) {
+                        Some(timed) => self.queue.ExecuteCommandLists(&timed),
+                        None => self.queue.ExecuteCommandLists(&lists[from..to]),
+                    }
                     from = to;
                 }
                 self.queue.Signal(&self.fence, *submitted)
@@ -8434,6 +8474,26 @@ fn submit_split_line(frames: f64) {
     }
 }
 
+/// Since the last frame-rate line, of the flushes among the steps with more
+/// than a few refreshes ([`flush_sift`]): nanoseconds sifting out those
+/// known to copy nothing, asking the write watch ahead, and the threads'
+/// copies; and the ranges asked ahead.
+static AMONG: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`AMONG`], for the frame-rate line.
+fn among_line(frames: f64) {
+    let r: Vec<f64> = AMONG.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "refreshes among the steps per frame, flushes of many: {:.2} ms sifting, {:.2} asking the write watch ahead over {:.0} \
+         ranges, {:.2} copying on the threads (VICTORY_FLUSH_SIFT is {})",
+        r[0] / 1e6,
+        r[1] / 1e6,
+        r[3],
+        r[2] / 1e6,
+        if flush_sift() { "on" } else { "off" },
+    );
+}
+
 /// More of the preparing, per frame, for the frame-rate line (diagnostics).
 #[cfg(feature = "diagnostics")]
 fn split_line(frames: f64) {
@@ -9133,6 +9193,18 @@ impl Batch {
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
+        let many = light && self.refreshes.len() > FEW;
+        let mut lap = std::time::Instant::now();
+        let sifted = many && flush_sift();
+        if sifted {
+            let started = std::time::Instant::now();
+            self.refreshes = sift_refreshes(std::mem::take(&mut self.refreshes));
+            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        if many {
+            AMONG[0].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            lap = std::time::Instant::now();
+        }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
         let ahead = self.refreshes.len() > 1;
@@ -9144,8 +9216,15 @@ impl Batch {
                 .filter(|r| r.0.asked_ahead())
                 .map(|r| (r.1, r.2))
                 .collect();
+            if many {
+                AMONG[3].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+            }
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        if many {
+            AMONG[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            lap = std::time::Instant::now();
         }
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
@@ -9159,7 +9238,7 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
+                    if refreshes.len() > FEW && !sifted && shadow.nothing_new(*from, *to - *from) {
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;
                     }
@@ -9180,10 +9259,45 @@ impl Batch {
                 Self::update(&shadow, from, to);
             }
         }
+        if many {
+            AMONG[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }
     }
+}
+
+/// At a flush among the steps with very many refreshes (the heap's buffer
+/// views once a frame), those known to copy nothing are sifted out on all
+/// threads before the write watch is asked ahead, as they are with few: it
+/// is asked for those left only. Without it the asking ahead takes all of
+/// them, and each is sifted beside the others' copies. (`VICTORY_FLUSH_SIFT=1`,
+/// after upstream c2aaf907.)
+fn flush_sift() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FLUSH_SIFT"))
+}
+
+/// [`flush_sift`]: the refreshes that may copy something, in their order.
+#[allow(clippy::type_complexity)]
+fn sift_refreshes(
+    refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    use std::sync::atomic::AtomicBool;
+    let refreshes = std::sync::Arc::new(refreshes);
+    let keep: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..refreshes.len()).map(|_| AtomicBool::new(false)).collect());
+    let (r, k) = (refreshes.clone(), keep.clone());
+    crate::shadow::wide_each(refreshes.len(), move |i| {
+        let (shadow, from, to) = &r[i];
+        if !shadow.nothing_new(*from, *to - *from) {
+            k[i].store(true, Ordering::Relaxed);
+        }
+    });
+    let refreshes = std::sync::Arc::try_unwrap(refreshes).unwrap_or_else(|a| (*a).clone());
+    let left: Vec<_> = refreshes.into_iter().zip(keep.iter()).filter(|(_, k)| k.load(Ordering::Relaxed)).map(|(r, _)| r).collect();
+    FLUSHES[2].fetch_add((keep.len() - left.len()) as u64, Ordering::Relaxed);
+    left
 }
 
 /// Copies title memory at submission. The ranges were checked against their
@@ -9824,6 +9938,7 @@ impl Meter {
         spans::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
+        among_line(frames);
         fresh_open_line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -10134,6 +10249,10 @@ impl Meter {
                     per_frame(5),
                     per_frame(6) / 1e3
                 );
+            }
+            pix::tick(draws);
+            if let Some(h) = host() {
+                gputime::line(h);
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(

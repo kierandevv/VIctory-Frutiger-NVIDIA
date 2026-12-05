@@ -29,9 +29,13 @@ pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;
 pub mod submit_merge;
-#[cfg(all(windows, feature = "diagnostics"))]
+pub mod title_passes;
+// (The sampling profiler, `VICTORY_PROFILE`, in every build: nothing runs
+// without the switch.)
+#[cfg(windows)]
 mod profile;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 mod stacks;
 #[cfg(windows)]
 mod threads;
@@ -54,7 +58,7 @@ pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub use profile::profile_on_schedule;
 #[cfg(windows)]
 pub use threads::disable_thread_calls;

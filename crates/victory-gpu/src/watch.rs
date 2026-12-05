@@ -259,6 +259,73 @@ thread_local! {
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    if let Some(pages) = kernel_written_one(first, last) {
+        return Some(pages);
+    }
+    // One asking covers one allocation. Memory of the process's own that is
+    // several allocations side by side (the title's graphics heap as
+    // write-watched memory, `VICTORY_HEAP_WRITE_WATCH`, is five: the title
+    // maps it in five pieces) is asked about allocation by allocation; a
+    // range whose first page is a view (`MEM_MAPPED`) is none of the
+    // kernel's to answer, as before. Refused whole, a host copy over two
+    // such allocations was taken for memory nobody watches and copied whole
+    // at every refresh (2.8 fps, 220 ms of refreshes a frame, 2026-11-30).
+    let pieces = allocations(first, last)?;
+    if pieces.len() < 2 {
+        return None;
+    }
+    let mut all = Vec::new();
+    for (a, b) in pieces {
+        all.extend(kernel_written_one(a, b)?);
+    }
+    Some(all)
+}
+
+/// Allocations of the process's own memory that the runtime made
+/// write-watched in place of title views (`VICTORY_HEAP_WRITE_WATCH`), as
+/// `[first, last)` pages, in order: told by [`write_watched`]. Asking
+/// Windows instead (`VirtualQuery` at each refused asking) was a fifth of
+/// the submitting thread's time: most refused askings are of views, and the
+/// process has thousands of them (2026-11-30).
+static OWN_WATCHED: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+/// The runtime made `[at, at + len)` an allocation of write-watched memory
+/// of the process's own (`on`), or gave it up (`!on`).
+pub fn write_watched(at: usize, len: usize, on: bool) {
+    let (first, last) = (at / PAGE, (at + len).div_ceil(PAGE));
+    let mut own = OWN_WATCHED.write().unwrap_or_else(|e| e.into_inner());
+    own.retain(|&(a, b)| b <= first || last <= a);
+    if on {
+        own.push((first, last));
+        own.sort_unstable();
+    }
+}
+
+/// `[first, last)` (pages) cut where one allocation of [`OWN_WATCHED`] ends
+/// and the next begins; `None` unless all of it lies in them.
+fn allocations(first: usize, last: usize) -> Option<Vec<(usize, usize)>> {
+    let own = OWN_WATCHED.read().unwrap_or_else(|e| e.into_inner());
+    if own.is_empty() {
+        return None;
+    }
+    let mut pieces = Vec::new();
+    let mut at = first;
+    let mut i = own.partition_point(|&(_, b)| b <= at);
+    while at < last {
+        let &(a, b) = own.get(i)?;
+        if a > at {
+            return None;
+        }
+        let end = b.min(last);
+        pieces.push((at, end));
+        at = end;
+        i += 1;
+    }
+    Some(pieces)
+}
+
+/// [`kernel_written`] for a range in one allocation.
+fn kernel_written_one(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {

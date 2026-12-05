@@ -879,6 +879,435 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
     (lo & !15, hi.next_multiple_of(16))
 }
 
+/// Writes declared over all of a big copy, narrowed to the pieces the card
+/// is known to write (`VICTORY_NARROW_WRITES=1`; off by default).
+///
+/// The title's skinning passes write through one view of its 174 MB
+/// graphics heap, so every one of them (13 a frame) is declared over all of
+/// the heap's copy in the card's memory: the card compares every piece of it
+/// after each, the pieces that differ are fetched and landed, and every
+/// flight is taken to write all of it (`VICTORY_COPY_CENSUS`, 2026-11-30:
+/// 2.2 GB a frame declared over that one copy, while the title's CPU writes
+/// 38 MB a frame into 61 of its 174 MiB). What a compare finds changed is
+/// learned here, piece by piece; once a copy has been seen whole
+/// [`WARM`] times, such a declaration becomes one over the learned pieces
+/// only, but for every [`full_every`]th, which is declared whole as before.
+///
+/// Why a piece written outside the learned ones is still found: the
+/// compare stores a piece's new hash only for the pieces it compares
+/// (`host::CARD_COMPARE`), so a piece left out keeps the hash of when it was
+/// last sent up or compared, and the next whole declaration finds it
+/// changed, fetches it and learns it. Until then the bytes the card wrote
+/// there are not in title memory (other copies of the same bytes, the CPU,
+/// late fills read the older ones), and a send of the CPU's bytes into that
+/// piece meanwhile would take them over: a few frames of a stale piece at
+/// worst, where the card starts writing a piece it never wrote before.
+pub(crate) mod narrow {
+    use super::*;
+    use std::collections::{BTreeSet, HashMap};
+
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_NARROW_WRITES").is_some_and(|v| v == "1") && crate::host::relay())
+    }
+
+    /// Whole declarations seen before narrowing starts.
+    const WARM: u32 = 8;
+    /// Copies smaller than this are declared as asked.
+    const BIG: u64 = 16 << 20;
+
+    /// Every this many big declarations of a copy, one is declared whole
+    /// (`VICTORY_NARROW_FULL_EVERY`, 16; 2 to 1000).
+    fn full_every() -> u64 {
+        static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *N.get_or_init(|| {
+            std::env::var("VICTORY_NARROW_FULL_EVERY").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(16).clamp(2, 1000)
+        })
+    }
+
+    #[derive(Default)]
+    struct Learned {
+        /// Offsets in the copy `[lo, hi)` of pieces a compare found changed.
+        pieces: BTreeSet<(usize, usize)>,
+        /// Whole declarations compared so far.
+        whole: u32,
+        /// Big declarations asked for.
+        asked: u64,
+    }
+
+    static ALL: Mutex<Option<HashMap<u64, Learned>>> = Mutex::new(None);
+    /// Since the last line: declarations narrowed, declared whole, bytes
+    /// declared instead of the whole, bytes the whole would have been.
+    /// [4]: the runs declared for the narrowed ones.
+    static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+    /// Runs this close are declared as one, the bytes between them too
+    /// (`VICTORY_NARROW_GAP_KB`, 512; 0: as learned). Every declared range
+    /// is looked for among those of the copy not landed yet
+    /// ([`Shadow::writing`], one after another): with a run a learned
+    /// stretch, thousands a frame of the heap's took a third of the
+    /// submitting thread (profile, 2026-11-30).
+    fn gap() -> usize {
+        static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *GAP.get_or_init(|| std::env::var("VICTORY_NARROW_GAP_KB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(512) << 10)
+    }
+
+    /// `runs` (in order, apart) with those `gap` bytes or less apart joined.
+    fn joined_over(runs: Vec<(usize, usize)>, gap: usize) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+        for (lo, hi) in runs {
+            match out.last_mut() {
+                Some(last) if lo <= last.1 + gap => last.1 = last.1.max(hi),
+                _ => out.push((lo, hi)),
+            }
+        }
+        out
+    }
+
+    fn big(s: &Shadow, len: u64) -> bool {
+        s.card.is_some() && s.len >= BIG && len >= s.len / 2
+    }
+
+    /// What to declare instead of `len` bytes at `address` of `s`: runs
+    /// (title address, bytes), or `None` for as asked.
+    pub(super) fn narrowed(s: &Shadow, address: u64, len: u64) -> Option<Vec<(usize, usize)>> {
+        if !on() || !big(s, len) {
+            return None;
+        }
+        let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+        let learned = all.get_or_insert_with(HashMap::new).entry(s.id).or_default();
+        learned.asked += 1;
+        if learned.whole < WARM || learned.asked % full_every() == 0 || learned.pieces.is_empty() {
+            COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let from = address.saturating_sub(s.start) as usize;
+        let runs = joined_over(runs_in(&learned.pieces, from, from + len as usize), gap());
+        if runs.is_empty() {
+            COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        COUNTS[4].fetch_add(runs.len() as u64, Ordering::Relaxed);
+        COUNTS[2].fetch_add(runs.iter().map(|r| (r.1 - r.0) as u64).sum(), Ordering::Relaxed);
+        COUNTS[3].fetch_add(len, Ordering::Relaxed);
+        Some(runs.into_iter().map(|(lo, hi)| (s.start as usize + lo, hi - lo)).collect())
+    }
+
+    /// The pieces of `pieces` inside offsets `[from, to)`, cut to it and
+    /// joined where they meet. (A piece is at most 64 KiB and some bytes of
+    /// skew: one that begins up to 64 KiB before `from` may reach into it.)
+    fn runs_in(pieces: &BTreeSet<(usize, usize)>, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for &(lo, hi) in pieces.range((from.saturating_sub(1 << 17), 0)..) {
+            if lo >= to {
+                break;
+            }
+            let (lo, hi) = (lo.max(from), hi.min(to));
+            if lo >= hi {
+                continue;
+            }
+            match runs.last_mut() {
+                Some(last) if last.1 >= lo => last.1 = last.1.max(hi),
+                _ => runs.push((lo, hi)),
+            }
+        }
+        runs
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn learned_pieces_become_joined_runs_inside_the_range() {
+            let k = 1 << 16;
+            let pieces: BTreeSet<(usize, usize)> = [(0, k), (k, 2 * k), (5 * k, 6 * k), (9 * k, 10 * k)].into();
+            // All of it: the first two meet.
+            assert_eq!(runs_in(&pieces, 0, 16 * k), vec![(0, 2 * k), (5 * k, 6 * k), (9 * k, 10 * k)]);
+            // Cut to the range at both ends.
+            assert_eq!(runs_in(&pieces, k / 2, 5 * k + 10), vec![(k / 2, 2 * k), (5 * k, 5 * k + 10)]);
+            // Nothing learned inside.
+            assert!(runs_in(&pieces, 2 * k, 5 * k).is_empty());
+            assert!(runs_in(&BTreeSet::new(), 0, 16 * k).is_empty());
+        }
+
+        #[test]
+        fn runs_close_together_are_joined() {
+            let runs = vec![(0, 10), (15, 20), (100, 110), (111, 120)];
+            assert_eq!(joined_over(runs.clone(), 0), runs);
+            assert_eq!(joined_over(runs.clone(), 5), vec![(0, 20), (100, 120)]);
+            assert_eq!(joined_over(runs, 1000), vec![(0, 120)]);
+        }
+    }
+
+    /// A compare of `s` found the piece at offsets `[lo, hi)` changed.
+    pub(crate) fn learn(s: &Shadow, lo: usize, hi: usize) {
+        if !on() || s.len < BIG {
+            return;
+        }
+        let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+        all.get_or_insert_with(HashMap::new).entry(s.id).or_default().pieces.insert((lo, hi));
+    }
+
+    /// A range of `s` declared over `[from, to)` (offsets) was compared.
+    pub(crate) fn compared(s: &Shadow, from: usize, to: usize) {
+        if !on() || !big(s, (to - from) as u64) {
+            return;
+        }
+        let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+        all.get_or_insert_with(HashMap::new).entry(s.id).or_default().whole += 1;
+    }
+
+    pub(super) fn line(frames: f64) {
+        if !on() {
+            return;
+        }
+        let c: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+        let (copies, pieces) = {
+            let all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+            all.as_ref().map_or((0, 0), |a| (a.len(), a.values().map(|l| l.pieces.len()).sum::<usize>()))
+        };
+        let f = frames.max(1.0);
+        tracing::info!(
+            "writes declared over big copies (VICTORY_NARROW_WRITES), per frame: {:.1} narrowed to the learned pieces in {:.0} runs \
+             ({:.1} MB declared instead of {:.1}), {:.1} declared whole; {copies} copies, {pieces} pieces learned (one whole every {})",
+            c[0] as f64 / f,
+            c[4] as f64 / f,
+            c[2] as f64 / f / 1048576.0,
+            c[3] as f64 / f / 1048576.0,
+            c[1] as f64 / f,
+            full_every()
+        );
+    }
+}
+
+/// What the title memory copied into host copies is (`VICTORY_COPY_CENSUS=1`;
+/// off unless asked for: a lock at every take). Every ten frame-rate lines:
+/// the copies that took the most bytes, per frame, with what they are (in
+/// write-combined memory, with a side in the card's memory, a window, in
+/// place) and whether shaders were ever declared to write them; and the
+/// bytes split by those. To choose which copies could live in memory the
+/// card reads where the CPU writes it (one side, nothing sent, nothing
+/// compared): those shaders never write.
+mod census {
+    use super::*;
+    use std::collections::HashMap;
+
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_CENSUS").is_some_and(|v| v == "1"))
+    }
+
+    #[derive(Default)]
+    struct Entry {
+        start: u64,
+        len: u64,
+        wc: bool,
+        card: bool,
+        window: bool,
+        placed: bool,
+        /// Bytes taken and takes, since the last report.
+        bytes: u64,
+        takes: u64,
+        /// Bytes taken since the last frame-rate line, and the lines with any.
+        line_bytes: u64,
+        active_lines: u32,
+        /// Bytes shaders were declared to write, since the last report; ever.
+        shader: u64,
+        ever_shader: bool,
+        /// For copies of 64 MiB or more: by MiB of the copy, bytes taken,
+        /// takes, and bytes shaders were declared to write (since the last
+        /// report).
+        regions: Option<HashMap<u64, [u64; 3]>>,
+    }
+
+    /// Copies this big are counted by MiB too.
+    const BIG: u64 = 64 << 20;
+
+    struct State {
+        all: HashMap<u64, Entry>,
+        frames: f64,
+        lines: u32,
+    }
+
+    static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+    fn with(s: &Shadow, f: impl FnOnce(&mut Entry)) {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let state = state.get_or_insert_with(|| State { all: HashMap::new(), frames: 0.0, lines: 0 });
+        let e = state.all.entry(s.id).or_insert_with(|| Entry {
+            start: s.start,
+            len: s.len,
+            wc: is_write_combined(s.start, s.len),
+            card: s.card.is_some(),
+            window: s.window,
+            placed: s.place.is_some(),
+            regions: (s.len >= BIG).then(HashMap::new),
+            ..Default::default()
+        });
+        f(e);
+    }
+
+    /// Adds `[from, to)` (title addresses) to `regions` at `slot`, by MiB.
+    fn by_mib(regions: &mut HashMap<u64, [u64; 3]>, start: u64, from: u64, to: u64, slot: usize, takes: bool) {
+        let (from, to) = (from.saturating_sub(start), to.saturating_sub(start));
+        let mut at = from;
+        while at < to {
+            let mib = at >> 20;
+            let end = ((mib + 1) << 20).min(to);
+            let r = regions.entry(mib).or_default();
+            r[slot] += end - at;
+            if takes {
+                r[1] += 1;
+            }
+            at = end;
+        }
+    }
+
+    /// Title memory `[from, to)` taken into `s`.
+    pub(super) fn copied(s: &Shadow, from: usize, to: usize) {
+        if !on() {
+            return;
+        }
+        let bytes = to.saturating_sub(from) as u64;
+        with(s, |e| {
+            e.bytes += bytes;
+            e.takes += 1;
+            e.line_bytes += bytes;
+            if let Some(regions) = e.regions.as_mut() {
+                by_mib(regions, e.start, from as u64, to as u64, 0, true);
+            }
+        });
+    }
+
+    /// Shaders are declared to write `len` bytes of `s` at `address`.
+    pub(super) fn shader_written(s: &Shadow, address: u64, len: u64) {
+        if !on() {
+            return;
+        }
+        with(s, |e| {
+            e.shader += len;
+            e.ever_shader = true;
+            if let Some(regions) = e.regions.as_mut() {
+                by_mib(regions, e.start, address, address + len, 2, false);
+            }
+        });
+    }
+
+    /// At each frame-rate line (`frames` since the last).
+    pub(super) fn line(frames: f64) {
+        if !on() {
+            return;
+        }
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.as_mut() else { return };
+        state.frames += frames;
+        state.lines += 1;
+        for e in state.all.values_mut() {
+            if e.line_bytes > 0 {
+                e.active_lines += 1;
+            }
+            e.line_bytes = 0;
+        }
+        if state.lines < 10 {
+            return;
+        }
+        let frames = state.frames.max(1.0);
+        let mb = |b: u64| b as f64 / frames / 1048576.0;
+        let total: u64 = state.all.values().map(|e| e.bytes).sum();
+        let split = |f: &dyn Fn(&Entry) -> bool| state.all.values().filter(|e| f(e)).map(|e| e.bytes).sum::<u64>();
+        let (never, wc, card, window, placed) = (
+            split(&|e| !e.ever_shader),
+            split(&|e| e.wc),
+            split(&|e| e.card),
+            split(&|e| e.window),
+            split(&|e| e.placed),
+        );
+        let never_wc = split(&|e| !e.ever_shader && e.wc);
+        let never_not_wc = split(&|e| !e.ever_shader && !e.wc);
+        let copies = state.all.values().filter(|e| e.bytes > 0).count();
+        tracing::info!(
+            "copy census (VICTORY_COPY_CENSUS), last {:.0} frames: {:.1} MB a frame taken into {copies} host copies; of it, copies \
+             shaders never wrote {:.1} MB ({:.1} in write-combined memory, {:.1} not), write-combined {:.1}, with a card side {:.1}, \
+             windows {:.1}, in place {:.1}",
+            frames,
+            mb(total),
+            mb(never),
+            mb(never_wc),
+            mb(never_not_wc),
+            mb(wc),
+            mb(card),
+            mb(window),
+            mb(placed)
+        );
+        let mut top: Vec<&Entry> = state.all.values().filter(|e| e.bytes > 0).collect();
+        top.sort_unstable_by_key(|e| std::cmp::Reverse(e.bytes));
+        for (i, e) in top.iter().take(25).enumerate() {
+            tracing::info!(
+                "copy census #{}: {:#x} +{:.1} MB: {:.2} MB a frame ({:.0}%), {:.1} takes a frame, changed in {} of {} lines; {}{}{}{}shaders write {}",
+                i + 1,
+                e.start,
+                e.len as f64 / 1048576.0,
+                mb(e.bytes),
+                100.0 * e.bytes as f64 / total.max(1) as f64,
+                e.takes as f64 / frames,
+                e.active_lines,
+                state.lines,
+                if e.wc { "write-combined, " } else { "" },
+                if e.card { "card side, " } else { "" },
+                if e.window { "window, " } else { "" },
+                if e.placed { "in place, " } else { "" },
+                if e.ever_shader { format!("{:.2} MB a frame (ever: yes)", mb(e.shader)) } else { "never".to_owned() },
+            );
+        }
+        // The big copies, by MiB: where in them the bytes taken are, and
+        // what of those MiBs shaders write.
+        for e in top.iter().filter(|e| e.regions.is_some()).take(2) {
+            let regions = e.regions.as_ref().map(|r| {
+                let mut all: Vec<(u64, [u64; 3])> = r.iter().map(|(&k, &v)| (k, v)).collect();
+                all.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(v[0]));
+                all
+            });
+            let Some(all) = regions else { continue };
+            let written_mibs = all.iter().filter(|(_, v)| v[2] > 0).count();
+            let taken_written: u64 = all.iter().filter(|(_, v)| v[2] > 0).map(|(_, v)| v[0]).sum();
+            tracing::info!(
+                "copy census, {:#x} +{:.0} MB by MiB: {} MiBs taken from, {:.2} MB a frame of it in the {} MiBs shaders write",
+                e.start,
+                e.len as f64 / 1048576.0,
+                all.iter().filter(|(_, v)| v[0] > 0).count(),
+                mb(taken_written),
+                written_mibs
+            );
+            for (mib, v) in all.iter().take(20) {
+                tracing::info!(
+                    "copy census, {:#x} MiB {:>3} (+{:#x}): {:.3} MB a frame in {:.1} takes, shaders declared {:.2} MB a frame",
+                    e.start,
+                    mib,
+                    mib << 20,
+                    mb(v[0]),
+                    v[1] as f64 / frames,
+                    mb(v[2])
+                );
+            }
+        }
+        // A new count; what shaders ever wrote stays known.
+        state.all.retain(|_, e| e.ever_shader || e.bytes > 0);
+        for e in state.all.values_mut() {
+            e.bytes = 0;
+            e.takes = 0;
+            e.shader = 0;
+            e.active_lines = 0;
+            if let Some(regions) = e.regions.as_mut() {
+                regions.clear();
+            }
+        }
+        state.frames = 0.0;
+        state.lines = 0;
+    }
+}
+
 #[cfg(test)]
 mod card_tests {
     use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
@@ -1820,6 +2249,26 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     wide(jobs);
 }
 
+/// When a refresh of one copy is spread over several threads, and the
+/// bytes of each part ([`Shadow::take_all`]): `VICTORY_TAKE_WIDE_KB` (1024:
+/// a refresh of 1 MiB or more) and `VICTORY_TAKE_PART_KB` (256). The big
+/// heap's copy is refreshed some 36 times a frame, most of them under a
+/// MiB, on the submitting thread one run after another (`VICTORY_COPY_CENSUS`,
+/// 2026-11-30: 39.5 MB a frame in 333 takes).
+fn take_wide() -> (usize, usize) {
+    static SIZES: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *SIZES.get_or_init(|| {
+        let kb = |name: &str, unset: usize| {
+            std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(unset).clamp(4, 1 << 20) << 10
+        };
+        let sizes = (kb("VICTORY_TAKE_WIDE_KB", 1024), kb("VICTORY_TAKE_PART_KB", 256));
+        if sizes != (1 << 20, 256 << 10) {
+            tracing::info!(wide_kb = sizes.0 >> 10, part_kb = sizes.1 >> 10, "refreshes of one copy spread over threads from this size, in parts of this (VICTORY_TAKE_WIDE_KB, VICTORY_TAKE_PART_KB)");
+        }
+        sizes
+    })
+}
+
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
@@ -1988,6 +2437,8 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// where the card does the search (`VICTORY_CARD_BUFFERS_MIN_MB`); a
 /// window outside buffers cannot as the code stands.
 pub(crate) fn back_line(frames: f64) {
+    census::line(frames);
+    narrow::line(frames);
     let c: Vec<f64> = BACK_CLASS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if c.iter().all(|&v| v == 0.0) {
         return;
@@ -3445,6 +3896,7 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        census::shader_written(self, address, len);
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -3466,6 +3918,14 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        // A write declared over all of a big copy in the card's memory, of
+        // which the card is known to write a few pieces ([`narrow`]).
+        if let Some(runs) = narrow::narrowed(self, address, len) {
+            for (at, len) in runs {
+                list.defer_gpu_write(self, at, len);
+            }
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -4375,21 +4835,25 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 1 << 20;
-        const PART: usize = 256 << 10;
+        let (long, part) = take_wide();
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        if bytes < LONG || !crate::watch::light() {
+        if bytes < long || !crate::watch::light() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
             return bytes;
         }
-        let mut parts = Vec::with_capacity(bytes / PART + runs.len());
+        let mut parts = Vec::with_capacity(bytes / part.max(1) + runs.len());
         for (from, to, known) in runs {
             let mut at = from;
             while at < to {
-                // Whole pages to a part.
-                let next = ((at / PAGE) * PAGE + PART).min(to);
+                // Whole pages to a part (parts under a page: whole
+                // 4 KiB).
+                let next = if part >= PAGE {
+                    ((at / PAGE) * PAGE + part).min(to)
+                } else {
+                    ((at / KERNEL_PAGE) * KERNEL_PAGE + part.max(KERNEL_PAGE)).min(to)
+                };
                 parts.push((at, next, known));
                 at = next;
             }
@@ -4485,6 +4949,7 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        census::copied(self, from, to);
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
