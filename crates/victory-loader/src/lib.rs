@@ -29,7 +29,6 @@ pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;
 pub mod submit_merge;
-pub mod title_passes;
 // (The sampling profiler, `VICTORY_PROFILE`, in every build: nothing runs
 // without the switch.)
 #[cfg(windows)]
